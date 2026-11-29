@@ -5,6 +5,10 @@ import { initSnapshots, copyWebglCanvasTo2d } from './vendor/brick-studio/packag
 import { initThumbnails } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/thumbnail-pipeline.js'
 import { encodeHash, toUint8Array } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/url-hash-codec.js'
 import { Broadcaster, Viewer } from './share.js'
+import { installBufferCache } from './webgl-buffer-cache.js'
+import { initCrashGuard } from './crash-guard.js'
+import { initWebglRecovery } from './webgl-recovery.js'
+import { createNotice } from './notice.js'
 import { Elm } from './src/Main.elm'
 
 const siteRoot = new URL(import.meta.env.VITE_SITE_ROOT ?? '../', window.location.href).href
@@ -73,6 +77,37 @@ window.addEventListener(
   },
   true,
 )
+
+// The boot guard (crash-guard.js): when the previous page did not end
+// normally (iOS killed it, most likely for memory, and reloaded it), this
+// load starts in safe mode: undrawn meshes are freed sooner and a notice says
+// so. One load only. (Brick Play has no music to leave out, and the canvas
+// size belongs to the shared viewport.)
+const crashGuard = initCrashGuard()
+const safeMode = crashGuard.safeMode
+const notice = createNotice()
+
+// elm-explorations/webgl never frees the GPU buffers of a mesh it has drawn.
+// The build swaps in a cache that frees the buffers of meshes left undrawn
+// (webgl-buffer-cache.js, webgl-kernel-patch.mjs); it has to be in place
+// before the first canvas.
+installBufferCache(globalThis, safeMode ? { idleSweeps: 2 } : {})
+
+// A lost WebGL context (phones drop it under memory pressure or in the
+// background) is recovered by a reload once the page is shown again, at most
+// twice in five minutes (webgl-recovery.js). The events do not bubble, hence
+// the capture phase.
+initWebglRecovery({ guard: crashGuard, notice, language: readLanguage })
+window.addEventListener('webglcontextlost', () => console.warn('[brick-play] WebGL context lost'), true)
+window.addEventListener('webglcontextrestored', () => console.warn('[brick-play] WebGL context restored'), true)
+
+if (safeMode) {
+  notice.show(
+    readLanguage() === 'en'
+      ? 'Palikkaleikki restarted after a crash: lighter on memory for now.'
+      : 'Palikkaleikki käynnistyi uudelleen kaatumisen jälkeen: kevyempi muistinkäyttö tällä kertaa.',
+  )
+}
 
 let initialHash = window.location.hash ?? ''
 

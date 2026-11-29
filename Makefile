@@ -65,7 +65,9 @@ dev: play-dev ## Start Vite dev server (WATCH_PORT)
 .PHONY: watch
 watch: dev ## Alias for dev (start Vite dev server on WATCH_PORT)
 
-build/.stamp: elm-tailwind-gen index.html main.js main.css vite.config.mjs $(PLAY_SOURCES) $(ELM_PACKAGE_SOURCES)
+PLAY_JS_SOURCES := $(filter-out %.test.mjs,$(wildcard *.js *.mjs))
+
+build/.stamp: elm-tailwind-gen index.html main.css $(PLAY_JS_SOURCES) $(PLAY_SOURCES) $(ELM_PACKAGE_SOURCES)
 	mkdir -p build
 	$(VITE) build --outDir build
 	touch $@
