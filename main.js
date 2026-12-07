@@ -9,6 +9,7 @@ import { installBufferCache } from './webgl-buffer-cache.js'
 import { initCrashGuard } from './crash-guard.js'
 import { initWebglRecovery } from './webgl-recovery.js'
 import { createNotice } from './notice.js'
+import { setupGamepad } from './vendor/brick-studio/packages/brick-frame-game/runtime/gamepad.js'
 import { Elm } from './src/Main.elm'
 
 const siteRoot = new URL(import.meta.env.VITE_SITE_ROOT ?? '../', window.location.href).href
@@ -150,6 +151,7 @@ const runtime = initBricksRuntime({
 })
 
 runtime.app?.ports?.rememberHintSeen?.subscribe(rememberHintSeen)
+setupGamepad(runtime.app?.ports, { maxSlots: 1 })
 
 // A test-only bridge for deterministic browser acceptance tests. It is opt-in,
 // only present in Vite development mode, and routes pointer events through the

@@ -114,6 +114,8 @@ import EmbeddedParts
 import FeatherIcons
 import Flate
 import Free.Catalog as FreeCatalog
+import Game.Gamepad as Gamepad
+import Game.XboxHints as XboxHints exposing (Button(..))
 import Gear.Placements as Placements
 import Html exposing (Html, button, div, h1, h2, header, input, li, p, span, text, ul)
 import Html.Attributes as Attr
@@ -138,7 +140,7 @@ import Process
 import Render.Camera as Camera
 import Render.Style as Style
 import Ring
-import Set
+import Set exposing (Set)
 import ShareModal
 import Shortcuts as PlayShortcuts
 import Simulation
@@ -261,7 +263,46 @@ type alias Model =
     , motorHighlight : Maybe Int
     , motorHighlightCounter : Int
     , floorEnabled : Bool
+    , gamepad : Gamepad.Pad
+    , dockCursor : Int
+    , lastSelectedIds : Set Int
+    , gamepadRepeat : Maybe GamepadRepeat
+    , yButtonState : YButtonState
     }
+
+
+type RepeatSource
+    = FromStick
+    | FromDPad
+
+
+type RepeatDir
+    = RepeatLeft
+    | RepeatRight
+    | RepeatUp
+    | RepeatDown
+
+
+type alias GamepadRepeat =
+    { source : RepeatSource
+    , dir : RepeatDir
+    , remaining : Float
+    }
+
+
+type YButtonState
+    = YIdle
+    | YHeld { usedChord : Bool }
+
+
+repeatInitialDelay : Float
+repeatInitialDelay =
+    0.32
+
+
+repeatInterval : Float
+repeatInterval =
+    0.11
 
 
 {-| A participant in a reverse sharing session.
@@ -389,6 +430,8 @@ type Msg
     | Cut
     | Copy
     | Paste
+    | Duplicate
+    | ToggleGroupLock
     | Group
     | Ungroup
     | TurnSelection TurnDirection
@@ -479,6 +522,7 @@ type Msg
     | NoOp
     | WindowResized Int Int
     | ThumbnailLoaded { file : String, color : Int, url : String, title : String }
+    | GamepadUpdated Gamepad.State
 
 
 {-| Parse room ID from #/watch/:roomId or #/live/:roomId
@@ -928,6 +972,11 @@ init flags =
             , motorHighlight = Nothing
             , motorHighlightCounter = 0
             , floorEnabled = True
+            , gamepad = Gamepad.init
+            , dockCursor = 0
+            , lastSelectedIds = Set.empty
+            , gamepadRepeat = Nothing
+            , yButtonState = YIdle
             }
 
         fetchViewportSize =
@@ -1360,6 +1409,9 @@ passesWhileTidying msg =
             True
 
         Tick _ ->
+            True
+
+        GamepadUpdated _ ->
             True
 
         DismissToast _ ->
@@ -2047,7 +2099,16 @@ settle before after =
             else
                 checked
     in
-    withTechnicSettings (ringClosed unshifted)
+    withTechnicSettings (rememberSelection (ringClosed unshifted))
+
+
+rememberSelection : Model -> Model
+rememberSelection model =
+    if Set.isEmpty model.studio.selection then
+        model
+
+    else
+        { model | lastSelectedIds = model.studio.selection }
 
 
 {-| The Tidy up plan for the studio's document: what `Studio.Health` would move.
@@ -2323,7 +2384,7 @@ step msg model =
             placePart part.file part.color part.name model
 
         SetFreeTab tab ->
-            ( { model | activeTab = tab }, Cmd.none )
+            ( { model | activeTab = tab, dockCursor = 0 }, Cmd.none )
 
         SetPaintColour colour ->
             let
@@ -2341,7 +2402,7 @@ step msg model =
                 ( index, loadCmd ) =
                     ensureLibrary model.ldrawBase model.search.index
             in
-            ( { model | search = searchState query index }, loadCmd )
+            ( { model | search = searchState query index, dockCursor = 0 }, loadCmd )
 
         SearchOpened ->
             let
@@ -2382,6 +2443,16 @@ step msg model =
 
         Paste ->
             runCore Core.pasteClipboard model
+
+        Duplicate ->
+            if model.free then
+                runCore Core.duplicateSelection model
+
+            else
+                ( model, Cmd.none )
+
+        ToggleGroupLock ->
+            runCore Core.toggleGroupLock model
 
         Group ->
             runCore Core.groupSelection model
@@ -2626,20 +2697,25 @@ step msg model =
             ( model, Ports.downloadStudioIo { filename = "model.io", ldrText = ldrText } )
 
         Tick delta ->
-            if model.playing then
-                let
-                    newTime =
-                        model.currentTime + delta / 1000.0
-                in
-                ( { model
-                    | currentTime = newTime
-                    , simulation = Simulation.setTime newTime model.simulation
-                  }
-                , Cmd.none
-                )
+            let
+                simModel =
+                    if model.playing then
+                        let
+                            newTime =
+                                model.currentTime + delta / 1000.0
+                        in
+                        { model
+                            | currentTime = newTime
+                            , simulation = Simulation.setTime newTime model.simulation
+                        }
 
-            else
-                ( model, Cmd.none )
+                    else
+                        model
+
+                dtSec =
+                    min 0.05 (delta / 1000.0)
+            in
+            tickGamepad dtSec simModel
 
         GlobePressed point ->
             ( { model
@@ -3277,6 +3353,9 @@ step msg model =
               }
             , Cmd.none
             )
+
+        GamepadUpdated raw ->
+            handleGamepadUpdate raw model
 
 
 {-| Show a temporary toast message for 3 seconds.
@@ -4038,13 +4117,14 @@ subscriptions model =
         , Ports.reverseStatusChanged ReverseStatusChanged
         , Ports.reverseParticipantUpdated ReverseParticipantUpdated
         , Ports.reverseParticipantLeft ReverseParticipantLeft
+        , Ports.gamepadState GamepadUpdated
         , case model.reverseHostRoom of
             Just _ ->
                 Time.every 1000 ReverseHostTick
 
             Nothing ->
                 Sub.none
-        , if model.playing then
+        , if model.playing || Gamepad.isConnected model.gamepad then
             Browser.Events.onAnimationFrameDelta Tick
 
           else
@@ -4125,7 +4205,7 @@ viewNormalBuilder model =
                 [ h1 [ Attr.class "sr-only" ] [ text (I18n.appPlaygroundTitle model.language) ]
                 , HamburgerMenu.viewWithLanguage model.language (menuConfig model)
                 , shareButton model.language
-                , helpButton model.language
+                , helpButton (Gamepad.isConnected model.gamepad) model.language
                 , if model.liveBroadcasting then
                     livePill model
 
@@ -5707,8 +5787,8 @@ clearable model =
 {-| The visible shortcut-reference button: it toggles the help overlay, as the
 `?` key does.
 -}
-helpButton : Language -> Html Msg
-helpButton lang =
+helpButton : Bool -> Language -> Html Msg
+helpButton xboxConnected lang =
     button
         [ onClick ToggleHelp
         , Attr.attribute "aria-label" (I18n.headerShortcuts lang)
@@ -5729,7 +5809,7 @@ helpButton lang =
         , Attr.style "transition" "all 150ms ease"
         , Attr.class "touch-target"
         ]
-        [ Icon.featherSized 18 "help-circle" ]
+        [ XboxHints.smallHintOrIcon xboxConnected BtnStart (Icon.featherSized 18 "help-circle") ]
 
 
 {-| The DOM id of the menu panel, for `aria-controls`.
@@ -5987,14 +6067,14 @@ kitDockView model =
         , Attr.style "pointer-events" "auto"
         , keepFocusOnCanvas
         ]
-        (List.map (viewKitCard model) model.inventory)
+        (List.indexedMap (viewKitCard model (List.length model.inventory)) model.inventory)
 
 
 {-| A kit item as a compact picture card. Its name, part number, colour and
 count are in the tooltip and accessible name; the image corner shows "left/kit".
 -}
-viewKitCard : Model -> PartKitItem -> Html Msg
-viewKitCard model item =
+viewKitCard : Model -> Int -> Int -> PartKitItem -> Html Msg
+viewKitCard model total idx item =
     let
         remaining =
             remainingForItem model item
@@ -6004,6 +6084,9 @@ viewKitCard model item =
 
         colourName =
             Colours.nameOf item.color
+
+        isCursor =
+            Gamepad.isConnected model.gamepad && modBy (max 1 total) model.dockCursor == idx
     in
     PartCard.compactView
         { imageUrl =
@@ -6022,7 +6105,7 @@ viewKitCard model item =
 
             else
                 Nothing
-        , attributes = [ keepFocusOnCanvas ]
+        , attributes = keepFocusOnCanvas :: gamepadCursorAttrs isCursor
         }
 
 
@@ -6064,7 +6147,17 @@ freeDockView model =
                 , Attr.style "gap" "0.375rem"
                 , Attr.style "min-width" "0"
                 ]
-                [ tabRow model
+                [ if Gamepad.isConnected model.gamepad then
+                    XboxHints.badgeSmall BtnLB
+
+                  else
+                    text ""
+                , tabRow model
+                , if Gamepad.isConnected model.gamepad then
+                    XboxHints.badgeSmall BtnRB
+
+                  else
+                    text ""
                 , searchField model
                 ]
             , cardsRow model
@@ -6400,9 +6493,15 @@ cardsRow model =
                 [ text message ]
             ]
 
+        entries =
+            freeEntries model
+
+        renderFreeCards =
+            List.indexedMap (freeCard model (List.length entries)) entries
+
         children =
             if notSearching model then
-                List.map (freeCard model) (freeEntries model)
+                renderFreeCards
 
             else
                 case model.search.index of
@@ -6421,7 +6520,7 @@ cardsRow model =
                                 note ("No parts match \"" ++ String.trim model.search.query ++ "\".")
 
                             _ ->
-                                List.map (freeCard model) (freeEntries model)
+                                renderFreeCards
     in
     div
         [ Attr.attribute "role" "group"
@@ -6451,11 +6550,14 @@ cardsRow model =
 {-| One free-dock part as a compact picture card, in the paint colour. Its name
 and part number are in the tooltip and the accessible name.
 -}
-freeCard : Model -> FreeCatalog.Entry -> Html Msg
-freeCard model entry =
+freeCard : Model -> Int -> Int -> FreeCatalog.Entry -> Html Msg
+freeCard model total idx entry =
     let
         colourName =
             Colours.nameOf model.paintColour
+
+        isCursor =
+            Gamepad.isConnected model.gamepad && modBy (max 1 total) model.dockCursor == idx
     in
     PartCard.compactView
         { imageUrl = Maybe.map .url (Dict.get (PartCard.thumbnailKey entry.file model.paintColour) model.thumbnails)
@@ -6463,8 +6565,21 @@ freeCard model entry =
         , ariaLabel = "Add " ++ entry.name ++ " (" ++ colourName ++ ")"
         , badge = Nothing
         , onClick = Just (AddFreePart { file = entry.file, color = model.paintColour, name = entry.name })
-        , attributes = [ keepFocusOnCanvas ]
+        , attributes = keepFocusOnCanvas :: gamepadCursorAttrs isCursor
         }
+
+
+gamepadCursorAttrs : Bool -> List (Html.Attribute msg)
+gamepadCursorAttrs isCursor =
+    if isCursor then
+        [ Attr.attribute "data-gamepad-cursor" "true"
+        , Attr.style "outline" "3px solid #FAC80A"
+        , Attr.style "outline-offset" "2px"
+        , Attr.style "box-shadow" "0 0 12px rgba(250, 200, 10, 0.5)"
+        ]
+
+    else
+        []
 
 
 descriptionSuffix : String -> String
@@ -6497,12 +6612,53 @@ helpRows model =
             , technic = technicMode model
             , hasInventory = not (List.isEmpty model.inventory)
             }
-    in
-    if model.coarsePointer || isNarrow model then
-        I18n.touchHelpRows model.language config
 
-    else
-        I18n.shortcutsHelpRows model.language config
+        baseRows =
+            if model.coarsePointer || isNarrow model then
+                I18n.touchHelpRows model.language config
+
+            else
+                I18n.shortcutsHelpRows model.language config
+
+        gamepadSection =
+            case model.language of
+                Fi ->
+                    ( "Peliohjain (Xbox)"
+                    , [ ( "Oikea sauva (RS)", "Kierrä kameraa" )
+                      , ( "LT / RT", "Loitonna / lähennä kameraa (ei valintaa) tai laske / nosta" )
+                      , ( "Vasen sauva (LS)", "Siirrä palikkaa (valinta) tai selaa palikoita & välilehtiä" )
+                      , ( "D-Pad", "Selaa telakkaa (◀▶) tai väriä (▲▼)" )
+                      , ( "A", "Lisää korostettu palikka" )
+                      , ( "B", "Sulje kehä / poista valinta / kumoa" )
+                      , ( "X", "Poista valinta / tee uudelleen" )
+                      , ( "Y", "Käännä (+suunta: 4-suuntakääntö) tai valitse viimeisin" )
+                      , ( "View (⧉)", "Monista valinta (vapaa) / kumoa" )
+                      , ( "L3", "Vaihda siirtoaskelta (1 nuppi / ½ nuppi / hieno)" )
+                      , ( "R3", "Ryhmälukko tai sovita näkymä" )
+                      , ( "LB / RB", "Vaihda palikkavälilehteä" )
+                      , ( "Menu (≡)", "Avaa tai sulje ohje" )
+                      ]
+                    )
+
+                En ->
+                    ( "Controller (Xbox)"
+                    , [ ( "Right Stick (RS)", "Orbit camera" )
+                      , ( "LT / RT", "Zoom out / in (unselected) or lower / raise" )
+                      , ( "Left Stick (LS)", "Nudge brick (selected) or cycle bricks & tabs" )
+                      , ( "D-Pad", "Browse dock (◀▶) or cycle colour (▲▼)" )
+                      , ( "A", "Add highlighted brick" )
+                      , ( "B", "Close ring / deselect / undo" )
+                      , ( "X", "Delete selection / redo" )
+                      , ( "Y", "Turn (+dir: 4-way turn/tip) or reselect last brick" )
+                      , ( "View (⧉)", "Duplicate selection (free) / undo" )
+                      , ( "L3", "Cycle move step (1 stud / ½ stud / fine)" )
+                      , ( "R3", "Toggle group lock or fit view" )
+                      , ( "LB / RB", "Switch catalog tab" )
+                      , ( "Menu (≡)", "Toggle help" )
+                      ]
+                    )
+    in
+    baseRows ++ [ gamepadSection ]
 
 
 {-| Play or pause the machine. Highlighted while it runs, like the old
@@ -6742,6 +6898,751 @@ nextMotorGear currentId gears =
                                 findNext rest
             in
             findNext gears
+
+
+hasBlockingModal : Model -> Bool
+hasBlockingModal model =
+    model.helpOpen
+        || model.menuOpen
+        || model.tidyOpen
+        || model.shareModal
+        /= Nothing
+        || model.snapshotModal
+        /= Nothing
+
+
+isReadOnlyBoard : Model -> Bool
+isReadOnlyBoard model =
+    model.viewerRoom /= Nothing || model.reverseHostRoom /= Nothing
+
+
+heldDirection : Gamepad.State -> Maybe ( RepeatSource, RepeatDir )
+heldDirection pad =
+    if pad.dpadLeft then
+        Just ( FromDPad, RepeatLeft )
+
+    else if pad.dpadRight then
+        Just ( FromDPad, RepeatRight )
+
+    else if pad.dpadUp then
+        Just ( FromDPad, RepeatUp )
+
+    else if pad.dpadDown then
+        Just ( FromDPad, RepeatDown )
+
+    else if max (abs pad.leftX) (abs pad.leftY) >= 0.55 then
+        if abs pad.leftX >= abs pad.leftY then
+            if pad.leftX < 0 then
+                Just ( FromStick, RepeatLeft )
+
+            else
+                Just ( FromStick, RepeatRight )
+
+        else if pad.leftY < 0 then
+            Just ( FromStick, RepeatUp )
+
+        else
+            Just ( FromStick, RepeatDown )
+
+    else
+        Nothing
+
+
+edgeDirection : Gamepad.Edges -> Maybe ( RepeatSource, RepeatDir )
+edgeDirection edges =
+    if edges.dpadLeft then
+        Just ( FromDPad, RepeatLeft )
+
+    else if edges.dpadRight then
+        Just ( FromDPad, RepeatRight )
+
+    else if edges.dpadUp then
+        Just ( FromDPad, RepeatUp )
+
+    else if edges.dpadDown then
+        Just ( FromDPad, RepeatDown )
+
+    else if edges.stickLeft then
+        Just ( FromStick, RepeatLeft )
+
+    else if edges.stickRight then
+        Just ( FromStick, RepeatRight )
+
+    else if edges.stickUp then
+        Just ( FromStick, RepeatUp )
+
+    else if edges.stickDown then
+        Just ( FromStick, RepeatDown )
+
+    else
+        Nothing
+
+
+tickGamepad : Float -> Model -> ( Model, Cmd Msg )
+tickGamepad dtSec model =
+    let
+        pad =
+            Gamepad.state model.gamepad
+    in
+    if not pad.connected then
+        ( { model | gamepadRepeat = Nothing, yButtonState = YIdle }, Cmd.none )
+
+    else
+        let
+            blocked =
+                hasBlockingModal model
+
+            yawDelta =
+                if not blocked && abs pad.rightX >= 0.05 then
+                    pad.rightX * dtSec * 2.4
+
+                else
+                    0
+
+            pitchDelta =
+                if not blocked && abs pad.rightY >= 0.05 then
+                    -pad.rightY * dtSec * 1.8
+
+                else
+                    0
+
+            canZoom =
+                not blocked && not (Core.hasSelection model.studio)
+
+            ltEff =
+                if canZoom && pad.lt > 0.08 then
+                    pad.lt
+
+                else
+                    0
+
+            rtEff =
+                if canZoom && pad.rt > 0.08 then
+                    pad.rt
+
+                else
+                    0
+
+            zoomAxis =
+                ltEff - rtEff
+
+            zoomRatio =
+                if abs zoomAxis > 0.001 then
+                    e ^ (zoomAxis * dtSec * 1.4)
+
+                else
+                    0
+
+            camModel =
+                if yawDelta /= 0 || pitchDelta /= 0 || zoomRatio /= 0 then
+                    { model | studio = Core.orbitCamera yawDelta pitchDelta zoomRatio model.studio }
+
+                else
+                    model
+        in
+        if blocked || isReadOnlyBoard camModel || pad.y then
+            ( { camModel | gamepadRepeat = Nothing }, Cmd.none )
+
+        else
+            case heldDirection pad of
+                Just ( src, dir ) ->
+                    case camModel.gamepadRepeat of
+                        Just rep ->
+                            if rep.source == src && rep.dir == dir then
+                                if rep.remaining - dtSec <= 0 then
+                                    let
+                                        ( stepped, cmd ) =
+                                            applyGamepadDirection src dir camModel
+                                    in
+                                    ( { stepped | gamepadRepeat = Just { rep | remaining = repeatInterval } }
+                                    , cmd
+                                    )
+
+                                else
+                                    ( { camModel | gamepadRepeat = Just { rep | remaining = rep.remaining - dtSec } }
+                                    , Cmd.none
+                                    )
+
+                            else
+                                ( { camModel | gamepadRepeat = Just { source = src, dir = dir, remaining = repeatInitialDelay } }
+                                , Cmd.none
+                                )
+
+                        Nothing ->
+                            ( { camModel | gamepadRepeat = Just { source = src, dir = dir, remaining = repeatInitialDelay } }
+                            , Cmd.none
+                            )
+
+                Nothing ->
+                    ( { camModel | gamepadRepeat = Nothing }, Cmd.none )
+
+
+handleGamepadUpdate : Gamepad.State -> Model -> ( Model, Cmd Msg )
+handleGamepadUpdate raw model =
+    if raw.slot /= 0 then
+        ( model, Cmd.none )
+
+    else
+        let
+            ( nextPad, edges ) =
+                Gamepad.update raw model.gamepad
+
+            pad =
+                Gamepad.state nextPad
+
+            updatedModel =
+                { model | gamepad = nextPad }
+
+            ( afterYRelease, releaseCmd ) =
+                case updatedModel.yButtonState of
+                    YHeld { usedChord } ->
+                        if not pad.y then
+                            let
+                                cleared =
+                                    { updatedModel | yButtonState = YIdle }
+                            in
+                            if not usedChord && not (hasBlockingModal cleared) && not (isReadOnlyBoard cleared) && Core.hasSelection cleared.studio then
+                                step (TurnSelection TurnRight) cleared
+
+                            else
+                                ( cleared, Cmd.none )
+
+                        else
+                            ( updatedModel, Cmd.none )
+
+                    YIdle ->
+                        ( updatedModel, Cmd.none )
+
+            ( nextModel, actionCmd ) =
+                if afterYRelease.helpOpen then
+                    if edges.b || edges.back || edges.start then
+                        step ToggleHelp afterYRelease
+
+                    else
+                        ( afterYRelease, Cmd.none )
+
+                else if afterYRelease.menuOpen then
+                    if edges.b || edges.start then
+                        step CloseMenu afterYRelease
+
+                    else
+                        ( afterYRelease, Cmd.none )
+
+                else if afterYRelease.tidyOpen then
+                    if edges.b then
+                        step CancelTidy afterYRelease
+
+                    else if edges.a then
+                        step ApplyTidy afterYRelease
+
+                    else
+                        ( afterYRelease, Cmd.none )
+
+                else if afterYRelease.shareModal /= Nothing then
+                    if edges.b then
+                        step CloseShareModal afterYRelease
+
+                    else
+                        ( afterYRelease, Cmd.none )
+
+                else if afterYRelease.snapshotModal /= Nothing then
+                    if edges.b then
+                        closeSnapshot afterYRelease
+
+                    else
+                        ( afterYRelease, Cmd.none )
+
+                else if edges.start then
+                    step ToggleHelp { afterYRelease | yButtonState = YIdle, gamepadRepeat = Nothing }
+
+                else if isReadOnlyBoard afterYRelease then
+                    if edges.r3 then
+                        step FitView afterYRelease
+
+                    else
+                        ( afterYRelease, Cmd.none )
+
+                else if edges.lb then
+                    if afterYRelease.free then
+                        cycleFreeTab -1 { afterYRelease | yButtonState = YIdle, gamepadRepeat = Nothing }
+
+                    else
+                        cycleDockCursor -1 { afterYRelease | yButtonState = YIdle, gamepadRepeat = Nothing }
+
+                else if edges.rb then
+                    if afterYRelease.free then
+                        cycleFreeTab 1 { afterYRelease | yButtonState = YIdle, gamepadRepeat = Nothing }
+
+                    else
+                        cycleDockCursor 1 { afterYRelease | yButtonState = YIdle, gamepadRepeat = Nothing }
+
+                else
+                    let
+                        chordTurn =
+                            if pad.y && Core.hasSelection afterYRelease.studio then
+                                case edgeDirection edges of
+                                    Just ( _, RepeatLeft ) ->
+                                        Just TurnLeft
+
+                                    Just ( _, RepeatRight ) ->
+                                        Just TurnRight
+
+                                    Just ( _, RepeatUp ) ->
+                                        Just TipForward
+
+                                    Just ( _, RepeatDown ) ->
+                                        Just TipBackward
+
+                                    Nothing ->
+                                        Nothing
+
+                            else
+                                Nothing
+                    in
+                    case chordTurn of
+                        Just turnDir ->
+                            step (TurnSelection turnDir) { afterYRelease | yButtonState = YHeld { usedChord = True }, gamepadRepeat = Nothing }
+
+                        Nothing ->
+                            if edges.y then
+                                if Core.hasSelection afterYRelease.studio then
+                                    ( { afterYRelease | yButtonState = YHeld { usedChord = False }, gamepadRepeat = Nothing }, Cmd.none )
+
+                                else
+                                    reselectLastOrLatest afterYRelease
+
+                            else if edges.back then
+                                if Core.hasSelection afterYRelease.studio && afterYRelease.free then
+                                    step Duplicate afterYRelease
+
+                                else
+                                    step Undo afterYRelease
+
+                            else if edges.r3 then
+                                if Core.groupLock afterYRelease.studio /= Core.GroupLockDisabled then
+                                    step ToggleGroupLock afterYRelease
+
+                                else
+                                    step FitView afterYRelease
+
+                            else if edges.l3 then
+                                cycleStepSize afterYRelease
+
+                            else if edges.a then
+                                addHighlightedDockPart afterYRelease
+
+                            else if edges.b then
+                                if afterYRelease.ringPart /= Nothing then
+                                    step CloseRing afterYRelease
+
+                                else if Core.hasSelection afterYRelease.studio then
+                                    runCore (Core.update (Core.Select Set.empty)) afterYRelease
+
+                                else
+                                    step Undo afterYRelease
+
+                            else if edges.x then
+                                if Core.hasSelection afterYRelease.studio then
+                                    step Delete afterYRelease
+
+                                else if Core.canRedo afterYRelease.studio then
+                                    step Redo afterYRelease
+
+                                else
+                                    ( afterYRelease, Cmd.none )
+
+                            else if edges.rt then
+                                if Core.hasSelection afterYRelease.studio then
+                                    step RaiseSelection afterYRelease
+
+                                else
+                                    ( afterYRelease, Cmd.none )
+
+                            else if edges.lt then
+                                if Core.hasSelection afterYRelease.studio then
+                                    step LowerSelection afterYRelease
+
+                                else
+                                    ( afterYRelease, Cmd.none )
+
+                            else
+                                case edgeDirection edges of
+                                    Just ( src, dir ) ->
+                                        let
+                                            ( dirModel, dirCmd ) =
+                                                applyGamepadDirection src dir afterYRelease
+                                        in
+                                        ( { dirModel | gamepadRepeat = Just { source = src, dir = dir, remaining = repeatInitialDelay } }, dirCmd )
+
+                                    Nothing ->
+                                        ( afterYRelease, Cmd.none )
+        in
+        ( nextModel, Cmd.batch [ releaseCmd, actionCmd ] )
+
+
+applyGamepadDirection : RepeatSource -> RepeatDir -> Model -> ( Model, Cmd Msg )
+applyGamepadDirection source dir model =
+    case source of
+        FromDPad ->
+            case dir of
+                RepeatLeft ->
+                    cycleDockCursor -1 model
+
+                RepeatRight ->
+                    cycleDockCursor 1 model
+
+                RepeatUp ->
+                    if model.free then
+                        cycleDockColour -1 model
+
+                    else
+                        ( model, Cmd.none )
+
+                RepeatDown ->
+                    if model.free then
+                        cycleDockColour 1 model
+
+                    else
+                        ( model, Cmd.none )
+
+        FromStick ->
+            if Core.hasSelection model.studio then
+                let
+                    nudgeDir =
+                        case dir of
+                            RepeatLeft ->
+                                StudioShortcuts.Left
+
+                            RepeatRight ->
+                                StudioShortcuts.Right
+
+                            RepeatUp ->
+                                StudioShortcuts.Away
+
+                            RepeatDown ->
+                                StudioShortcuts.Toward
+                in
+                step (MoveSelection nudgeDir) model
+
+            else
+                case dir of
+                    RepeatLeft ->
+                        cyclePlacedBrick -1 model
+
+                    RepeatRight ->
+                        cyclePlacedBrick 1 model
+
+                    RepeatUp ->
+                        if model.free then
+                            cycleFreeTab -1 model
+
+                        else
+                            cycleDockCursor -1 model
+
+                    RepeatDown ->
+                        if model.free then
+                            cycleFreeTab 1 model
+
+                        else
+                            cycleDockCursor 1 model
+
+
+cycleDockCursor : Int -> Model -> ( Model, Cmd Msg )
+cycleDockCursor dir model =
+    if model.free then
+        let
+            entries =
+                freeEntries model
+
+            count =
+                List.length entries
+        in
+        if count <= 0 then
+            ( model, Cmd.none )
+
+        else
+            let
+                nextCursor =
+                    modBy count (model.dockCursor + dir)
+
+                nextModel =
+                    { model | dockCursor = nextCursor }
+            in
+            case entries |> List.drop nextCursor |> List.head of
+                Just entry ->
+                    showToast entry.name nextModel
+
+                Nothing ->
+                    ( nextModel, Cmd.none )
+
+    else
+        let
+            count =
+                List.length model.inventory
+        in
+        if count <= 0 then
+            ( model, Cmd.none )
+
+        else
+            let
+                nextCursor =
+                    modBy count (model.dockCursor + dir)
+
+                nextModel =
+                    { model | dockCursor = nextCursor }
+            in
+            case model.inventory |> List.drop nextCursor |> List.head of
+                Just item ->
+                    showToast (kitItemName nextModel item) nextModel
+
+                Nothing ->
+                    ( nextModel, Cmd.none )
+
+
+addHighlightedDockPart : Model -> ( Model, Cmd Msg )
+addHighlightedDockPart model =
+    if model.free then
+        let
+            entries =
+                freeEntries model
+
+            count =
+                List.length entries
+        in
+        if count <= 0 then
+            ( model, Cmd.none )
+
+        else
+            case entries |> List.drop (modBy count model.dockCursor) |> List.head of
+                Just entry ->
+                    step (AddFreePart { file = entry.file, color = model.paintColour, name = entry.name }) model
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+    else
+        let
+            count =
+                List.length model.inventory
+        in
+        if count <= 0 then
+            ( model, Cmd.none )
+
+        else
+            case model.inventory |> List.drop (modBy count model.dockCursor) |> List.head of
+                Just item ->
+                    step (AddPart item) model
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+
+cycleFreeTab : Int -> Model -> ( Model, Cmd Msg )
+cycleFreeTab dir model =
+    let
+        tabsList =
+            FreeCatalog.tabs
+
+        count =
+            List.length tabsList
+
+        curIdx =
+            tabsList
+                |> List.indexedMap Tuple.pair
+                |> List.filter (\( _, t ) -> t == model.activeTab)
+                |> List.head
+                |> Maybe.map Tuple.first
+                |> Maybe.withDefault 0
+
+        nextTab =
+            tabsList
+                |> List.drop (modBy (max 1 count) (curIdx + dir))
+                |> List.head
+                |> Maybe.withDefault FreeCatalog.BricksTab
+
+        ( nextModel, cmd ) =
+            step (SetFreeTab nextTab) model
+
+        ( toasted, toastCmd ) =
+            showToast (FreeCatalog.tabLabel nextTab) nextModel
+    in
+    ( toasted, Cmd.batch [ cmd, toastCmd ] )
+
+
+cycleDockColour : Int -> Model -> ( Model, Cmd Msg )
+cycleDockColour dir model =
+    let
+        count =
+            List.length paintColours
+
+        curIdx =
+            paintColours
+                |> List.indexedMap Tuple.pair
+                |> List.filter (\( _, c ) -> c == model.paintColour)
+                |> List.head
+                |> Maybe.map Tuple.first
+                |> Maybe.withDefault 0
+
+        nextCode =
+            paintColours
+                |> List.drop (modBy (max 1 count) (curIdx + dir))
+                |> List.head
+                |> Maybe.withDefault model.paintColour
+
+        ( nextModel, cmd ) =
+            step (SetPaintColour nextCode) model
+
+        ( toasted, toastCmd ) =
+            showToast (Colours.nameOf nextCode) nextModel
+    in
+    ( toasted, Cmd.batch [ cmd, toastCmd ] )
+
+
+cyclePlacedBrick : Int -> Model -> ( Model, Cmd Msg )
+cyclePlacedBrick dir model =
+    let
+        placements =
+            Document.mainPlacements model.studio.document
+
+        ids =
+            List.map .id placements
+
+        count =
+            List.length ids
+    in
+    if count <= 0 then
+        ( model, Cmd.none )
+
+    else
+        let
+            idSet =
+                Set.fromList ids
+
+            anchorIds =
+                if Set.isEmpty model.studio.selection then
+                    Set.intersect model.lastSelectedIds idSet
+
+                else
+                    model.studio.selection
+
+            anchorIdx =
+                ids
+                    |> List.indexedMap Tuple.pair
+                    |> List.filter (\( _, id ) -> Set.member id anchorIds)
+                    |> List.head
+                    |> Maybe.map Tuple.first
+
+            nextIdx =
+                case anchorIdx of
+                    Just idx ->
+                        modBy count (idx + dir)
+
+                    Nothing ->
+                        if dir < 0 then
+                            count - 1
+
+                        else
+                            0
+        in
+        case ids |> List.drop nextIdx |> List.head of
+            Just targetId ->
+                let
+                    ( nextModel, cmd ) =
+                        runCore (Core.update (Core.SelectOnly targetId)) model
+
+                    ( toasted, toastCmd ) =
+                        case placedLabelFor nextModel of
+                            Just label ->
+                                showToast label nextModel
+
+                            Nothing ->
+                                ( nextModel, Cmd.none )
+                in
+                ( rememberSelection toasted, Cmd.batch [ cmd, toastCmd ] )
+
+            Nothing ->
+                ( model, Cmd.none )
+
+
+reselectLastOrLatest : Model -> ( Model, Cmd Msg )
+reselectLastOrLatest model =
+    let
+        existingIds =
+            Document.mainPlacements model.studio.document
+                |> List.map .id
+                |> Set.fromList
+
+        retained =
+            Set.intersect model.lastSelectedIds existingIds
+    in
+    if Set.isEmpty retained then
+        cyclePlacedBrick -1 model
+
+    else
+        let
+            ( nextModel, cmd ) =
+                runCore (Core.update (Core.Select retained)) model
+
+            ( toasted, toastCmd ) =
+                case placedLabelFor nextModel of
+                    Just label ->
+                        showToast label nextModel
+
+                    Nothing ->
+                        ( nextModel, Cmd.none )
+        in
+        ( rememberSelection toasted, Cmd.batch [ cmd, toastCmd ] )
+
+
+placedLabelFor : Model -> Maybe String
+placedLabelFor model =
+    Document.mainPlacements model.studio.document
+        |> List.filter (\p -> Set.member p.id model.studio.selection)
+        |> List.head
+        |> Maybe.map (\p -> placedName model p.part p.color)
+
+
+cycleStepSize : Model -> ( Model, Cmd Msg )
+cycleStepSize model =
+    let
+        nextSize =
+            case model.stepSize of
+                Step.Stud ->
+                    Step.HalfStud
+
+                Step.HalfStud ->
+                    Step.Bit
+
+                Step.Bit ->
+                    Step.Stud
+
+        label =
+            case ( model.language, nextSize ) of
+                ( Fi, Step.Stud ) ->
+                    "Askel: 1 nuppi"
+
+                ( Fi, Step.HalfStud ) ->
+                    "Askel: ½ nuppi"
+
+                ( Fi, Step.Bit ) ->
+                    "Askel: hieno"
+
+                ( En, Step.Stud ) ->
+                    "Step: 1 stud"
+
+                ( En, Step.HalfStud ) ->
+                    "Step: ½ stud"
+
+                ( En, Step.Bit ) ->
+                    "Step: fine"
+
+        ( nextModel, cmd ) =
+            step (SetStepSize nextSize) model
+
+        ( toasted, toastCmd ) =
+            showToast label nextModel
+    in
+    ( toasted, Cmd.batch [ cmd, toastCmd ] )
 
 
 {-| Main application program.

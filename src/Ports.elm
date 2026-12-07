@@ -9,6 +9,7 @@ port module Ports exposing
     , copyToClipboard
     , downloadStudioIo
     , dropReverseParticipant
+    , gamepadState
     , geometryFlattenFailed
     , geometryFlattened
     , liveAnimationReceived
@@ -42,6 +43,7 @@ pipeline (`initThumbnails` in `packages/brick-frame-viewport/runtime/thumbnail-p
 -}
 
 import Bytes exposing (Bytes)
+import Game.Gamepad as Gamepad
 import Json.Decode
 import Json.Encode
 
@@ -230,3 +232,8 @@ port reverseParticipantLeft : (String -> msg) -> Sub msg
 {-| Reverse Host: Drop / remove a participant and close their WebRTC connection.
 -}
 port dropReverseParticipant : String -> Cmd msg
+
+
+{-| Xbox / standard gamepad state snapshots from `gamepad.js`.
+-}
+port gamepadState : (Gamepad.State -> msg) -> Sub msg
