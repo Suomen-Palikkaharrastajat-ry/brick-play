@@ -114,6 +114,7 @@ import EmbeddedParts
 import FeatherIcons
 import Flate
 import Free.Catalog as FreeCatalog
+import Game.BuilderPad as BuilderPad exposing (GamepadRepeat, RepeatDir(..), RepeatSource(..))
 import Game.Gamepad as Gamepad
 import Game.XboxHints as XboxHints exposing (Button(..))
 import Gear.Placements as Placements
@@ -271,38 +272,9 @@ type alias Model =
     }
 
 
-type RepeatSource
-    = FromStick
-    | FromDPad
-
-
-type RepeatDir
-    = RepeatLeft
-    | RepeatRight
-    | RepeatUp
-    | RepeatDown
-
-
-type alias GamepadRepeat =
-    { source : RepeatSource
-    , dir : RepeatDir
-    , remaining : Float
-    }
-
-
 type YButtonState
     = YIdle
     | YHeld { usedChord : Bool }
-
-
-repeatInitialDelay : Float
-repeatInitialDelay =
-    0.32
-
-
-repeatInterval : Float
-repeatInterval =
-    0.11
 
 
 {-| A participant in a reverse sharing session.
@@ -6572,7 +6544,7 @@ freeCard model total idx entry =
 gamepadCursorAttrs : Bool -> List (Html.Attribute msg)
 gamepadCursorAttrs isCursor =
     if isCursor then
-        [ Attr.attribute "data-gamepad-cursor" "true"
+        [ BuilderPad.cursorAttribute
         , Attr.style "outline" "3px solid #FAC80A"
         , Attr.style "outline-offset" "2px"
         , Attr.style "box-shadow" "0 0 12px rgba(250, 200, 10, 0.5)"
@@ -6916,68 +6888,6 @@ isReadOnlyBoard model =
     model.viewerRoom /= Nothing || model.reverseHostRoom /= Nothing
 
 
-heldDirection : Gamepad.State -> Maybe ( RepeatSource, RepeatDir )
-heldDirection pad =
-    if pad.dpadLeft then
-        Just ( FromDPad, RepeatLeft )
-
-    else if pad.dpadRight then
-        Just ( FromDPad, RepeatRight )
-
-    else if pad.dpadUp then
-        Just ( FromDPad, RepeatUp )
-
-    else if pad.dpadDown then
-        Just ( FromDPad, RepeatDown )
-
-    else if max (abs pad.leftX) (abs pad.leftY) >= 0.55 then
-        if abs pad.leftX >= abs pad.leftY then
-            if pad.leftX < 0 then
-                Just ( FromStick, RepeatLeft )
-
-            else
-                Just ( FromStick, RepeatRight )
-
-        else if pad.leftY < 0 then
-            Just ( FromStick, RepeatUp )
-
-        else
-            Just ( FromStick, RepeatDown )
-
-    else
-        Nothing
-
-
-edgeDirection : Gamepad.Edges -> Maybe ( RepeatSource, RepeatDir )
-edgeDirection edges =
-    if edges.dpadLeft then
-        Just ( FromDPad, RepeatLeft )
-
-    else if edges.dpadRight then
-        Just ( FromDPad, RepeatRight )
-
-    else if edges.dpadUp then
-        Just ( FromDPad, RepeatUp )
-
-    else if edges.dpadDown then
-        Just ( FromDPad, RepeatDown )
-
-    else if edges.stickLeft then
-        Just ( FromStick, RepeatLeft )
-
-    else if edges.stickRight then
-        Just ( FromStick, RepeatRight )
-
-    else if edges.stickUp then
-        Just ( FromStick, RepeatUp )
-
-    else if edges.stickDown then
-        Just ( FromStick, RepeatDown )
-
-    else
-        Nothing
-
-
 tickGamepad : Float -> Model -> ( Model, Cmd Msg )
 tickGamepad dtSec model =
     let
@@ -7044,37 +6954,19 @@ tickGamepad dtSec model =
             ( { camModel | gamepadRepeat = Nothing }, Cmd.none )
 
         else
-            case heldDirection pad of
+            let
+                ( nextRepeat, stepDir ) =
+                    BuilderPad.tick dtSec pad camModel.gamepadRepeat
+
+                repeated =
+                    { camModel | gamepadRepeat = nextRepeat }
+            in
+            case stepDir of
                 Just ( src, dir ) ->
-                    case camModel.gamepadRepeat of
-                        Just rep ->
-                            if rep.source == src && rep.dir == dir then
-                                if rep.remaining - dtSec <= 0 then
-                                    let
-                                        ( stepped, cmd ) =
-                                            applyGamepadDirection src dir camModel
-                                    in
-                                    ( { stepped | gamepadRepeat = Just { rep | remaining = repeatInterval } }
-                                    , cmd
-                                    )
-
-                                else
-                                    ( { camModel | gamepadRepeat = Just { rep | remaining = rep.remaining - dtSec } }
-                                    , Cmd.none
-                                    )
-
-                            else
-                                ( { camModel | gamepadRepeat = Just { source = src, dir = dir, remaining = repeatInitialDelay } }
-                                , Cmd.none
-                                )
-
-                        Nothing ->
-                            ( { camModel | gamepadRepeat = Just { source = src, dir = dir, remaining = repeatInitialDelay } }
-                            , Cmd.none
-                            )
+                    applyGamepadDirection src dir repeated
 
                 Nothing ->
-                    ( { camModel | gamepadRepeat = Nothing }, Cmd.none )
+                    ( repeated, Cmd.none )
 
 
 handleGamepadUpdate : Gamepad.State -> Model -> ( Model, Cmd Msg )
@@ -7180,7 +7072,7 @@ handleGamepadUpdate raw model =
                     let
                         chordTurn =
                             if pad.y && Core.hasSelection afterYRelease.studio then
-                                case edgeDirection edges of
+                                case BuilderPad.edgeDirection edges of
                                     Just ( _, RepeatLeft ) ->
                                         Just TurnLeft
 
@@ -7266,13 +7158,13 @@ handleGamepadUpdate raw model =
                                     ( afterYRelease, Cmd.none )
 
                             else
-                                case edgeDirection edges of
+                                case BuilderPad.edgeDirection edges of
                                     Just ( src, dir ) ->
                                         let
                                             ( dirModel, dirCmd ) =
                                                 applyGamepadDirection src dir afterYRelease
                                         in
-                                        ( { dirModel | gamepadRepeat = Just { source = src, dir = dir, remaining = repeatInitialDelay } }, dirCmd )
+                                        ( { dirModel | gamepadRepeat = BuilderPad.arm ( src, dir ) }, dirCmd )
 
                                     Nothing ->
                                         ( afterYRelease, Cmd.none )
