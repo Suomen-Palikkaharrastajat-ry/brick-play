@@ -228,12 +228,16 @@ suite =
                             |> sendPad { connectedPad | y = True, dpadUp = True }
                             |> sendPad connectedPad
 
-                    -- X deletes, B undoes when unselected, X redoes when unselected
+                    -- X deletes, B with nothing selected does nothing, View undoes when
+                    -- unselected, X redoes when unselected
                     deleted =
                         stepPad { connectedPad | x = True } addedOne
 
-                    undoneDelete =
+                    bOnNothing =
                         stepPad { connectedPad | b = True } deleted
+
+                    undoneDelete =
+                        stepPad { connectedPad | back = True } deleted
 
                     redoneDelete =
                         stepPad { connectedPad | x = True } undoneDelete
@@ -284,6 +288,7 @@ suite =
                     , \_ -> Expect.equal (matricesOf yHeldChord) (matricesOf yChordReleased)
                     , \_ -> Expect.notEqual (matricesOf addedOne) (matricesOf yTippedForward)
                     , \_ -> Expect.equal 0 (List.length (Document.mainPlacements deleted.studio.document))
+                    , \_ -> Expect.equal deleted.studio.document bOnNothing.studio.document
                     , \_ -> Expect.equal 1 (List.length (Document.mainPlacements undoneDelete.studio.document))
                     , \_ -> Expect.equal 0 (List.length (Document.mainPlacements redoneDelete.studio.document))
                     , \_ -> Expect.equal ( Step.HalfStud, Step.Bit, Step.Stud ) ( stepHalf.stepSize, stepBit.stepSize, stepStud.stepSize )

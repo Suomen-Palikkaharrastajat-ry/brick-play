@@ -6601,7 +6601,7 @@ helpRows model =
                       , ( "Vasen sauva (LS)", "Siirrä palikkaa (valinta) tai selaa palikoita & välilehtiä" )
                       , ( "D-Pad", "Selaa telakkaa (◀▶) tai väriä (▲▼)" )
                       , ( "A", "Lisää korostettu palikka" )
-                      , ( "B", "Sulje kehä / poista valinta / kumoa" )
+                      , ( "B", "Sulje kehä / poista valinta" )
                       , ( "X", "Poista valinta / tee uudelleen" )
                       , ( "Y", "Käännä (+suunta: 4-suuntakääntö) tai valitse viimeisin" )
                       , ( "View (⧉)", "Monista valinta (vapaa) / kumoa" )
@@ -6619,7 +6619,7 @@ helpRows model =
                       , ( "Left Stick (LS)", "Nudge brick (selected) or cycle bricks & tabs" )
                       , ( "D-Pad", "Browse dock (◀▶) or cycle colour (▲▼)" )
                       , ( "A", "Add highlighted brick" )
-                      , ( "B", "Close ring / deselect / undo" )
+                      , ( "B", "Close ring / deselect" )
                       , ( "X", "Delete selection / redo" )
                       , ( "Y", "Turn (+dir: 4-way turn/tip) or reselect last brick" )
                       , ( "View (⧉)", "Duplicate selection (free) / undo" )
@@ -7124,6 +7124,8 @@ handleGamepadUpdate raw model =
                                 addHighlightedDockPart afterYRelease
 
                             else if edges.b then
+                                -- B backs out (closes the ring, then deselects) and never edits:
+                                -- undo is View's, so pressing B once too often is safe.
                                 if afterYRelease.ringPart /= Nothing then
                                     step CloseRing afterYRelease
 
@@ -7131,7 +7133,7 @@ handleGamepadUpdate raw model =
                                     runCore (Core.update (Core.Select Set.empty)) afterYRelease
 
                                 else
-                                    step Undo afterYRelease
+                                    ( afterYRelease, Cmd.none )
 
                             else if edges.x then
                                 if Core.hasSelection afterYRelease.studio then
