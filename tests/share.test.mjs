@@ -1254,3 +1254,101 @@ test('Reverse sharing participant messages and lifecycle', async (t) => {
     b.stop()
   })
 })
+
+test('Game rooms: seat limit and clock', async (t) => {
+  const startHost = async (opts = {}) => {
+    const b = new Broadcaster({
+      signalingUrl: 'https://sig.example.com',
+      WebSocket: MockWebSocket,
+      RTCPeerConnection: MockRTCPeerConnection,
+      ...opts,
+    })
+    const startPromise = b.start()
+    b.ws.simulateOpen()
+    await startPromise
+    return b
+  }
+
+  await t.test('turns away viewers beyond maxViewers with room_full', async () => {
+    const messages = []
+    const left = []
+    const b = await startHost({
+      maxViewers: 2,
+      onParticipantMessage: (id, msg) => messages.push([id, msg.type]),
+      onParticipantLeave: (id) => left.push(id),
+    })
+
+    for (const id of ['A', 'B', 'C']) {
+      await b.ws.simulateMessage({ type: 'viewer_join', viewerId: id })
+      b.dcs.get(id).dispatchEvent('open', {})
+    }
+
+    assert.equal(b.acceptedCount(), 2)
+    assert.ok(b.rejected.has('C'))
+    const sentToC = b.dcs.get('C').sent.map((s) => JSON.parse(s))
+    assert.deepEqual(sentToC, [{ type: 'room_full' }])
+
+    // A rejected viewer's messages are ignored and its leave is not reported.
+    b.dcs.get('C').dispatchEvent('message', { data: JSON.stringify({ type: 'participant_snapshot', bytes: [] }) })
+    assert.deepEqual(messages, [])
+    await b.ws.simulateMessage({ type: 'viewer_leave', viewerId: 'C' })
+    assert.deepEqual(left, [])
+    assert.equal(b.rejected.has('C'), false)
+
+    // A freed seat admits the next viewer.
+    await b.ws.simulateMessage({ type: 'viewer_leave', viewerId: 'A' })
+    assert.deepEqual(left, ['A'])
+    await b.ws.simulateMessage({ type: 'viewer_join', viewerId: 'D' })
+    assert.equal(b.rejected.has('D'), false)
+    assert.equal(b.acceptedCount(), 2)
+
+    b.stop()
+  })
+
+  await t.test('sends the welcome message to accepted viewers only', async () => {
+    const b = await startHost({ maxViewers: 1, welcome: () => ({ type: 'game', now: 1234 }) })
+    await b.ws.simulateMessage({ type: 'viewer_join', viewerId: 'A' })
+    b.dcs.get('A').dispatchEvent('open', {})
+    await b.ws.simulateMessage({ type: 'viewer_join', viewerId: 'B' })
+    b.dcs.get('B').dispatchEvent('open', {})
+
+    assert.deepEqual(b.dcs.get('A').sent.map((s) => JSON.parse(s)), [{ type: 'game', now: 1234 }])
+    assert.deepEqual(b.dcs.get('B').sent.map((s) => JSON.parse(s)), [{ type: 'room_full' }])
+    b.stop()
+  })
+
+  await t.test('no limit when maxViewers is unset', async () => {
+    const b = await startHost()
+    for (const id of ['A', 'B', 'C', 'D']) {
+      await b.ws.simulateMessage({ type: 'viewer_join', viewerId: id })
+    }
+    assert.equal(b.acceptedCount(), 4)
+    b.stop()
+  })
+
+  await t.test('viewer stops with status full on room_full and passes game clock on', async () => {
+    const statuses = []
+    const controls = []
+    const v = new Viewer({
+      signalingUrl: 'https://sig.example.com',
+      roomId: 'GAME123',
+      WebSocket: MockWebSocket,
+      RTCPeerConnection: MockRTCPeerConnection,
+      onStatus: (s) => statuses.push(s),
+      onControl: (msg) => controls.push(msg),
+    })
+    await v.start()
+    v.ws.simulateOpen()
+    await v.ws.simulateMessage({ type: 'offer', offer: { type: 'offer', sdp: 'x' } })
+    const dc = new MockDataChannel('state')
+    v.pc.dispatchEvent('datachannel', { channel: dc })
+
+    dc.dispatchEvent('message', { data: JSON.stringify({ type: 'game', now: 42 }) })
+    assert.deepEqual(controls, [{ type: 'game', now: 42 }])
+
+    dc.dispatchEvent('message', { data: JSON.stringify({ type: 'room_full' }) })
+    assert.equal(statuses.at(-1), 'full')
+    assert.equal(v.stopped, true)
+    assert.equal(v.reconnectTimer, null)
+  })
+})

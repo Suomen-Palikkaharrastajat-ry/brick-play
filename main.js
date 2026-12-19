@@ -116,14 +116,24 @@ const watchMatch = initialHash.match(/^#\/(?:watch|live)\/([A-Za-z0-9]{4,16})/i)
 const isViewer = Boolean(watchMatch)
 const viewerRoomId = watchMatch ? watchMatch[1].toUpperCase() : null
 
-const reverseParticipantMatch = initialHash.match(/^#\/play\/([A-Za-z0-9]{4,16})\/b\/(.+)/i)
+// Participant links: #/play/ROOM/b/PAYLOAD, or a timed game's
+// #/game/ROOM/MAX.START.MINUTES/b/PAYLOAD (see src/BuildGame.elm).
+const reverseParticipantMatch =
+  initialHash.match(/^#\/(play)\/([A-Za-z0-9]{4,16})\/b\/(.+)/i) ||
+  initialHash.match(/^#\/(game)\/([A-Za-z0-9]{4,16})\/(\d+\.\d+\.\d+)\/b\/(.+)/i)
 const isReverseParticipant = Boolean(reverseParticipantMatch)
-const reverseRoomId = reverseParticipantMatch ? reverseParticipantMatch[1].toUpperCase() : null
-const modelHash = reverseParticipantMatch ? `#b/${reverseParticipantMatch[2]}` : null
+const reverseRoomId = reverseParticipantMatch ? reverseParticipantMatch[2].toUpperCase() : null
+const reverseRoutePrefix = reverseParticipantMatch
+  ? reverseParticipantMatch[1].toLowerCase() === 'game'
+    ? `#/game/${reverseRoomId}/${reverseParticipantMatch[3]}`
+    : `#/play/${reverseRoomId}`
+  : null
 
-const gridMatch = initialHash.match(/^#\/grid\/([A-Za-z0-9]{4,16})/i)
+// Host grid: #/grid/ROOM, or a game's #/grid/ROOM/MAX.START.MINUTES.
+const gridMatch = initialHash.match(/^#\/grid\/([A-Za-z0-9]{4,16})(?:\/(\d+)\.(\d+)\.(\d+))?/i)
 const isReverseHost = Boolean(gridMatch)
 const reverseHostRoomId = gridMatch ? gridMatch[1].toUpperCase() : null
+const gameMaxParticipants = gridMatch && gridMatch[2] ? Number(gridMatch[2]) : 0
 
 const signalingUrl = import.meta.env.VITE_SIGNALING_URL || 'https://broadcast-signaling.palikkaharrastajat.workers.dev'
 
@@ -310,6 +320,11 @@ if (isViewer && viewerRoomId) {
     {
       onStatus: (s) => runtime.app?.ports?.reverseStatusChanged?.send(s),
       onError: (err) => runtime.app?.ports?.liveError?.send(err),
+      onControl: (msg) => {
+        if (msg?.type === 'game' && Number.isFinite(msg.now)) {
+          runtime.app?.ports?.gameClockOffset?.send(Math.round(msg.now - Date.now()))
+        }
+      },
     }
   )
   viewer.start().catch((err) => {
@@ -385,7 +400,7 @@ if (isViewer && viewerRoomId) {
         hashFrame = null
         const uint8 = toUint8Array(payload)
         const b64 = encodeHash(uint8).replace(/^#b\//, '')
-        window.history.replaceState(null, '', `#/play/${reverseRoomId}/b/${b64}`)
+        window.history.replaceState(null, '', `${reverseRoutePrefix}/b/${b64}`)
       }, 16)
     })
   }
@@ -395,6 +410,8 @@ if (isViewer && viewerRoomId) {
     signalingUrl,
     {
       roomId: reverseHostRoomId,
+      maxViewers: gameMaxParticipants,
+      welcome: gameMaxParticipants > 0 ? () => ({ type: 'game', now: Date.now() }) : null,
       onParticipantMessage: (viewerId, msg) => {
         runtime.app?.ports?.reverseParticipantUpdated?.send({
           id: viewerId,

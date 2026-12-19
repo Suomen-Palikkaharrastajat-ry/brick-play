@@ -1940,13 +1940,13 @@ shareModalTests =
                 in
                 Expect.all
                     [ \_ ->
-                        Expect.equal [ ShareModal.PartsSet, ShareModal.FixedModel, ShareModal.LivePreview ]
+                        Expect.equal [ ShareModal.PartsSet, ShareModal.FixedModel, ShareModal.LivePreview, ShareModal.Game ]
                             (ShareModal.availableKinds { free = False, hasInventory = True, hasPlacedUnglued = False })
                     , \_ ->
-                        Expect.equal [ ShareModal.PartsSet, ShareModal.PartialSet, ShareModal.FixedModel, ShareModal.LivePreview ]
+                        Expect.equal [ ShareModal.PartsSet, ShareModal.PartialSet, ShareModal.FixedModel, ShareModal.LivePreview, ShareModal.Game ]
                             (ShareModal.availableKinds { free = False, hasInventory = True, hasPlacedUnglued = True })
                     , \_ ->
-                        Expect.equal [ ShareModal.FreeBuilding, ShareModal.PartsSet, ShareModal.FixedModel, ShareModal.LivePreview ]
+                        Expect.equal [ ShareModal.FreeBuilding, ShareModal.PartsSet, ShareModal.FixedModel, ShareModal.LivePreview, ShareModal.Game ]
                             (ShareModal.availableKinds { free = True, hasInventory = False, hasPlacedUnglued = False })
                     , \_ ->
                         Query.fromHtml (view modalOpen)

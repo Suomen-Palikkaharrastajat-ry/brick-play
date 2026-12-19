@@ -1,5 +1,7 @@
 module ShareModal exposing
-    ( Config
+    ( Build
+    , Clock
+    , Config
     , Model
     , Msg(..)
     , ShareKind(..)
@@ -13,6 +15,10 @@ module ShareModal exposing
     , computeUrlWithLive
     , defaultKind
     , defaultReverseRoomId
+    , gameBaseKinds
+    , gameHostUrl
+    , gameParticipantUrl
+    , gameSettings
     , generateRoomId
     , hasPlacedUnglued
     , init
@@ -35,6 +41,9 @@ Provides a pure Elm QR code and link generator for builds, supporting:
   - Parts set mode (resetting loose parts to dock)
   - Partially built set (puzzle preserving board progress)
   - Fixed model mode (locked viewing without catalog)
+  - Live crafting (real-time broadcast)
+  - Game: a timed building session collected into a host grid, with a seat
+    limit, a start time and a building time (see `BuildGame`)
 
 Optimized for mobile touch targets (>=44px close/actions, >=48px selector cards)
 and camera readability with a 16px white quiet zone.
@@ -43,6 +52,7 @@ and camera readability with a 16px white quiet zone.
 
 import Array
 import Base64
+import BuildGame
 import Flate
 import Html exposing (Html, button, div, h2, text)
 import Html.Attributes as Attr
@@ -53,6 +63,7 @@ import Link
 import QRCode
 import Studio.HashPayload as HashPayload exposing (KitItem)
 import Svg.Attributes
+import Time
 import UI.Icon as Icon
 import UI.Theme as Theme
 
@@ -65,6 +76,7 @@ type ShareKind
     | PartialSet
     | FixedModel
     | LivePreview
+    | Game
 
 
 {-| State of the share modal.
@@ -77,6 +89,20 @@ type alias Model =
     , copiedParticipant : Bool
     , copiedHost : Bool
     , showQr : Bool
+    , gameMaxParticipants : Int
+    , gameStartTime : String
+    , gameBuildMinutes : Int
+    , gameBase : ShareKind
+    , clock : Maybe Clock
+    }
+
+
+{-| The time and zone when the dialog opened: game start times are local
+clock times turned into epoch milliseconds against it.
+-}
+type alias Clock =
+    { now : Int
+    , zone : Time.Zone
     }
 
 
@@ -88,6 +114,11 @@ type Msg
     | SetReverseRoomId String
     | ToggleQr
     | SetShowQr Bool
+    | SetClock Time.Zone Time.Posix
+    | SetGameMaxParticipants String
+    | SetGameStartTime String
+    | SetGameBuildMinutes String
+    | SetGameBase ShareKind
 
 
 {-| Update ShareModal model state.
@@ -114,6 +145,53 @@ update msg model =
         SetShowQr val ->
             { model | showQr = val }
 
+        SetClock zone posix ->
+            let
+                now =
+                    Time.posixToMillis posix
+
+                -- Five minutes from now, rounded up to the next five minutes.
+                defaultStart =
+                    BuildGame.clockText zone (((now + 5 * 60000) // 300000 + 1) * 300000)
+            in
+            { model
+                | clock = Just { now = now, zone = zone }
+                , gameStartTime =
+                    if String.isEmpty model.gameStartTime then
+                        defaultStart
+
+                    else
+                        model.gameStartTime
+                , reverseRoomId =
+                    if model.reverseRoomId == defaultReverseRoomId then
+                        generateRoomId now
+
+                    else
+                        model.reverseRoomId
+            }
+
+        SetGameMaxParticipants raw ->
+            case String.toInt (String.trim raw) of
+                Just n ->
+                    { model | gameMaxParticipants = BuildGame.clampMaxParticipants n }
+
+                Nothing ->
+                    model
+
+        SetGameStartTime raw ->
+            { model | gameStartTime = raw }
+
+        SetGameBuildMinutes raw ->
+            case String.toInt (String.trim raw) of
+                Just n ->
+                    { model | gameBuildMinutes = BuildGame.clampBuildMinutes n }
+
+                Nothing ->
+                    model
+
+        SetGameBase kind ->
+            { model | gameBase = kind }
+
 
 {-| Configuration and callbacks needed to render the modal.
 -}
@@ -134,6 +212,17 @@ type alias Config msg =
     , onCopyParticipantUrl : msg
     , onCopyHostUrl : msg
     , onToggleQr : msg
+    , toMsg : Msg -> msg
+    }
+
+
+{-| The build being shared, as the URL builders need it.
+-}
+type alias Build =
+    { baseUrl : String
+    , free : Bool
+    , document : Document
+    , inventory : List KitItem
     }
 
 
@@ -182,7 +271,7 @@ generateRoomId seed =
 -}
 isReverseSharingApplicable : ShareKind -> Bool
 isReverseSharingApplicable kind =
-    kind /= LivePreview
+    kind /= LivePreview && kind /= Game
 
 
 {-| Initialize the share modal with a selected kind.
@@ -196,6 +285,11 @@ init kind =
     , copiedParticipant = False
     , copiedHost = False
     , showQr = False
+    , gameMaxParticipants = BuildGame.defaultSettings.maxParticipants
+    , gameStartTime = ""
+    , gameBuildMinutes = BuildGame.defaultSettings.buildMinutes
+    , gameBase = FreeBuilding
+    , clock = Nothing
     }
 
 
@@ -215,6 +309,11 @@ initWithRoomId roomId kind =
     , copiedParticipant = False
     , copiedHost = False
     , showQr = False
+    , gameMaxParticipants = BuildGame.defaultSettings.maxParticipants
+    , gameStartTime = ""
+    , gameBuildMinutes = BuildGame.defaultSettings.buildMinutes
+    , gameBase = FreeBuilding
+    , clock = Nothing
     }
 
 
@@ -259,7 +358,88 @@ availableKinds config =
             else
                 [ FixedModel ]
     in
-    baseKinds ++ [ LivePreview ]
+    baseKinds ++ [ LivePreview, Game ]
+
+
+{-| The starting points a game can hand out: the build kinds that leave
+something to build (never a fixed model).
+-}
+gameBaseKinds : { free : Bool, hasInventory : Bool, hasPlacedUnglued : Bool } -> List ShareKind
+gameBaseKinds config =
+    case List.filter (\k -> k == FreeBuilding || k == PartsSet || k == PartialSet) (availableKinds config) of
+        [] ->
+            [ FreeBuilding ]
+
+        kinds ->
+            kinds
+
+
+{-| The game's starting point, falling back to the first one available.
+-}
+effectiveGameBase : Build -> Model -> ShareKind
+effectiveGameBase build model =
+    let
+        kinds =
+            gameBaseKinds (buildFlags build)
+    in
+    if List.member model.gameBase kinds then
+        model.gameBase
+
+    else
+        List.head kinds |> Maybe.withDefault FreeBuilding
+
+
+buildFlags : Build -> { free : Bool, hasInventory : Bool, hasPlacedUnglued : Bool }
+buildFlags build =
+    { free = build.free
+    , hasInventory = not (List.isEmpty build.inventory)
+    , hasPlacedUnglued = hasPlacedUnglued build.document
+    }
+
+
+{-| The game settings in the dialog, once the clock is known.
+-}
+gameSettings : Model -> Maybe BuildGame.Settings
+gameSettings model =
+    Maybe.map
+        (\clock ->
+            { maxParticipants = model.gameMaxParticipants
+            , startAt = BuildGame.startAtFromClock clock.zone clock.now model.gameStartTime // 1000 * 1000
+            , buildMinutes = model.gameBuildMinutes
+            }
+        )
+        model.clock
+
+
+{-| The participant link of a game:
+`${baseUrl}#/game/${roomId}/${settings}/b/${base64url}`
+-}
+gameParticipantUrl : Build -> Model -> Maybe String
+gameParticipantUrl build model =
+    gameSettings model
+        |> Maybe.map
+            (\settings ->
+                cleanBaseUrl build.baseUrl
+                    ++ "#/game/"
+                    ++ model.reverseRoomId
+                    ++ "/"
+                    ++ BuildGame.encode settings
+                    ++ "/b/"
+                    ++ computeBase64 (effectiveGameBase build model) build.free build.document build.inventory
+            )
+
+
+{-| The host grid link of a game: `${baseUrl}#/grid/${roomId}/${settings}`
+-}
+gameHostUrl : Build -> Model -> Maybe String
+gameHostUrl build model =
+    gameSettings model
+        |> Maybe.map
+            (\settings ->
+                computeReverseHostUrl build.baseUrl model.reverseRoomId
+                    ++ "/"
+                    ++ BuildGame.encode settings
+            )
 
 
 {-| Convert a share kind to a string for data-testid attributes.
@@ -281,6 +461,9 @@ kindToTestId kind =
 
         LivePreview ->
             "live"
+
+        Game ->
+            "game"
 
 
 {-| Compute the wire-format byte list for a share kind.
@@ -305,6 +488,9 @@ payloadFor kind free doc inventory =
             Link.fixedModelHash doc
 
         LivePreview ->
+            Link.freeHash doc
+
+        Game ->
             Link.freeHash doc
 
 
@@ -437,6 +623,9 @@ kindLabels lang kind =
         LivePreview ->
             ( shareOptionLivePreview lang, shareOptionLivePreviewDesc lang )
 
+        Game ->
+            ( shareOptionGame lang, shareOptionGameDesc lang )
+
 
 shareOptionLivePreview : Language -> String
 shareOptionLivePreview lang =
@@ -456,6 +645,26 @@ shareOptionLivePreviewDesc lang =
 
         En ->
             "Share a readonly link to let others watch you build in real time"
+
+
+shareOptionGame : Language -> String
+shareOptionGame lang =
+    case lang of
+        Fi ->
+            "Peli"
+
+        En ->
+            "Game"
+
+
+shareOptionGameDesc : Language -> String
+shareOptionGameDesc lang =
+    case lang of
+        Fi ->
+            "Ajastettu rakennuskisa: osallistujat rakentavat yhtä aikaa, ja näet mallit ruudukossa"
+
+        En ->
+            "Timed build-off: participants build at the same time and you watch their builds in a grid"
 
 
 {-| Render the responsive share modal.
@@ -678,9 +887,15 @@ viewQrToggle lang showQr onToggle =
 
 viewRightColumn : Language -> Config msg -> Model -> String -> List (Html msg)
 viewRightColumn lang config model fullUrl =
-    if model.reverseSharing then
-        [ viewParticipantCard lang config model
-        , viewHostCard lang config model
+    if model.selected == Game then
+        viewGameColumn lang config model
+
+    else if model.reverseSharing then
+        [ viewParticipantCard lang
+            config
+            model
+            (computeReverseParticipantUrl config.baseUrl model.reverseRoomId model.selected config.free config.document config.inventory)
+        , viewHostCard lang config model (computeReverseHostUrl config.baseUrl model.reverseRoomId)
         ]
 
     else if model.selected == LivePreview then
@@ -1240,12 +1455,9 @@ viewReverseToggle lang isReverse isEnabled onToggle =
         ]
 
 
-viewParticipantCard : Language -> Config msg -> Model -> Html msg
-viewParticipantCard lang config model =
+viewParticipantCard : Language -> Config msg -> Model -> String -> Html msg
+viewParticipantCard lang config model participantUrl =
     let
-        participantUrl =
-            computeReverseParticipantUrl config.baseUrl model.reverseRoomId model.selected config.free config.document config.inventory
-
         hasQr =
             canGenerateQr participantUrl
     in
@@ -1348,12 +1560,8 @@ viewParticipantCard lang config model =
         )
 
 
-viewHostCard : Language -> Config msg -> Model -> Html msg
-viewHostCard lang config model =
-    let
-        hostUrl =
-            computeReverseHostUrl config.baseUrl model.reverseRoomId
-    in
+viewHostCard : Language -> Config msg -> Model -> String -> Html msg
+viewHostCard lang config model hostUrl =
     div
         [ Attr.attribute "data-testid" "reverse-host-card"
         , Attr.style "display" "flex"
@@ -1523,3 +1731,237 @@ viewParticipantQrCode lang url showQr =
 
         Err _ ->
             text ""
+
+
+{-| The Game panel: the room settings, then the participant and host links.
+-}
+viewGameColumn : Language -> Config msg -> Model -> List (Html msg)
+viewGameColumn lang config model =
+    let
+        build =
+            { baseUrl = config.baseUrl
+            , free = config.free
+            , document = config.document
+            , inventory = config.inventory
+            }
+    in
+    viewGameSettings lang config build model
+        :: (case ( gameParticipantUrl build model, gameHostUrl build model ) of
+                ( Just participantUrl, Just hostUrl ) ->
+                    [ viewParticipantCard lang config model participantUrl
+                    , viewHostCard lang config model hostUrl
+                    ]
+
+                _ ->
+                    []
+           )
+
+
+viewGameSettings : Language -> Config msg -> Build -> Model -> Html msg
+viewGameSettings lang config build model =
+    let
+        baseKinds =
+            gameBaseKinds (buildFlags build)
+
+        selectedBase =
+            effectiveGameBase build model
+
+        endsText =
+            case ( gameSettings model, model.clock ) of
+                ( Just settings, Just clock ) ->
+                    let
+                        startText =
+                            BuildGame.clockText clock.zone settings.startAt
+
+                        endText =
+                            BuildGame.clockText clock.zone (BuildGame.endAt settings)
+
+                        tomorrow =
+                            settings.startAt - clock.now > 12 * 60 * 60000
+                    in
+                    case lang of
+                        Fi ->
+                            (if tomorrow then
+                                "Huomenna "
+
+                             else
+                                ""
+                            )
+                                ++ "klo "
+                                ++ startText
+                                ++ "–"
+                                ++ endText
+
+                        En ->
+                            (if tomorrow then
+                                "Tomorrow "
+
+                             else
+                                ""
+                            )
+                                ++ startText
+                                ++ "–"
+                                ++ endText
+
+                _ ->
+                    ""
+    in
+    div
+        [ Attr.attribute "data-testid" "game-settings"
+        , Attr.style "display" "flex"
+        , Attr.style "flex-direction" "column"
+        , Attr.style "gap" "10px"
+        , Attr.style "padding" "12px"
+        , Attr.style "border-radius" "8px"
+        , Attr.style "border" ("1px solid " ++ Theme.borderDefault)
+        , Attr.style "background" Theme.panelSubtleBackground
+        ]
+        ([ div
+            [ Attr.style "font-size" "13px"
+            , Attr.style "font-weight" "600"
+            , Attr.style "color" Theme.textPrimary
+            ]
+            [ text
+                (case lang of
+                    Fi ->
+                        "Pelin asetukset"
+
+                    En ->
+                        "Game settings"
+                )
+            ]
+         , viewGameField
+            (case lang of
+                Fi ->
+                    "Osallistujia enintään"
+
+                En ->
+                    "Max participants"
+            )
+            (Html.input
+                (Attr.type_ "number"
+                    :: Attr.min "1"
+                    :: Attr.max "99"
+                    :: Attr.step "1"
+                    :: Attr.attribute "inputmode" "numeric"
+                    :: Attr.value (String.fromInt model.gameMaxParticipants)
+                    :: Attr.attribute "data-testid" "game-max-participants"
+                    :: Html.Events.onInput (config.toMsg << SetGameMaxParticipants)
+                    :: gameInputStyle
+                )
+                []
+            )
+         , viewGameField
+            (case lang of
+                Fi ->
+                    "Alkamisaika"
+
+                En ->
+                    "Start time"
+            )
+            (Html.input
+                (Attr.type_ "time"
+                    :: Attr.value model.gameStartTime
+                    :: Attr.attribute "data-testid" "game-start-time"
+                    :: Html.Events.onInput (config.toMsg << SetGameStartTime)
+                    :: gameInputStyle
+                )
+                []
+            )
+         , viewGameField
+            (case lang of
+                Fi ->
+                    "Rakennusaika (min)"
+
+                En ->
+                    "Building time (min)"
+            )
+            (Html.input
+                (Attr.type_ "number"
+                    :: Attr.min "1"
+                    :: Attr.max "240"
+                    :: Attr.step "1"
+                    :: Attr.attribute "inputmode" "numeric"
+                    :: Attr.value (String.fromInt model.gameBuildMinutes)
+                    :: Attr.attribute "data-testid" "game-build-minutes"
+                    :: Html.Events.onInput (config.toMsg << SetGameBuildMinutes)
+                    :: gameInputStyle
+                )
+                []
+            )
+         ]
+            ++ (if List.length baseKinds > 1 then
+                    [ viewGameField
+                        (case lang of
+                            Fi ->
+                                "Lähtötilanne"
+
+                            En ->
+                                "Starting point"
+                        )
+                        (Html.select
+                            (Attr.attribute "data-testid" "game-base"
+                                :: Html.Events.onInput
+                                    (\v ->
+                                        config.toMsg
+                                            (SetGameBase
+                                                (List.filter (\k -> kindToTestId k == v) baseKinds
+                                                    |> List.head
+                                                    |> Maybe.withDefault selectedBase
+                                                )
+                                            )
+                                    )
+                                :: gameInputStyle
+                            )
+                            (List.map
+                                (\k ->
+                                    Html.option
+                                        [ Attr.value (kindToTestId k)
+                                        , Attr.selected (k == selectedBase)
+                                        ]
+                                        [ text (Tuple.first (kindLabels lang k)) ]
+                                )
+                                baseKinds
+                            )
+                        )
+                    ]
+
+                else
+                    []
+               )
+            ++ [ div
+                    [ Attr.attribute "data-testid" "game-schedule"
+                    , Attr.style "font-size" "11px"
+                    , Attr.style "color" Theme.textMuted
+                    , Attr.style "line-height" "1.3"
+                    ]
+                    [ text endsText ]
+               ]
+        )
+
+
+viewGameField : String -> Html msg -> Html msg
+viewGameField label control =
+    Html.label
+        [ Attr.style "display" "flex"
+        , Attr.style "align-items" "center"
+        , Attr.style "justify-content" "space-between"
+        , Attr.style "gap" "10px"
+        , Attr.style "font-size" "12px"
+        , Attr.style "color" Theme.textPrimary
+        ]
+        [ text label, control ]
+
+
+gameInputStyle : List (Html.Attribute msg)
+gameInputStyle =
+    [ Attr.style "width" "8.5rem"
+    , Attr.style "height" "34px"
+    , Attr.style "padding" "0 8px"
+    , Attr.style "border-radius" "6px"
+    , Attr.style "border" ("1px solid " ++ Theme.borderDefault)
+    , Attr.style "background" Theme.panelSurface
+    , Attr.style "color" Theme.textPrimary
+    , Attr.style "font-size" "13px"
+    , Attr.style "box-sizing" "border-box"
+    ]
