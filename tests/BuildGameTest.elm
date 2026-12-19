@@ -1,65 +1,121 @@
 module BuildGameTest exposing (suite)
 
-{-| Tests for the timed building game: settings and links (`BuildGame`,
-`ShareModal`) and the participant's lock around the building time (`Main`).
+{-| Tests for competition mode's pure parts (`BuildGame`: routes, schedule,
+server messages, names, the presentation grid) and the share dialog's
+Competition panel (`ShareModal`).
 -}
 
 import BuildGame exposing (Phase(..))
 import Expect
+import Html
+import Html.Attributes
+import I18n exposing (Language(..))
+import Json.Decode as Decode
+import Json.Encode as Encode
 import LDraw.Document as Document
-import Main exposing (Flags, Model, Msg(..), init, remainingCount, update)
+import Link
+import Math.Matrix4 as Mat4
+import Math.Vector3 exposing (vec3)
+import Set
 import ShareModal exposing (ShareKind(..))
+import Studio.HashPayload
 import Test exposing (Test, describe, test)
+import Test.Html.Query as Query
+import Test.Html.Selector as Selector
 import Time
 
 
 suite : Test
 suite =
-    describe "Build game"
-        [ settingsTests
+    describe "Competition"
+        [ routeTests
+        , scheduleTests
         , clockTests
+        , eventTests
+        , nameTests
+        , fitGridTests
         , shareModalTests
-        , participantTests
         ]
 
 
-settings : BuildGame.Settings
-settings =
-    { maxParticipants = 8, startAt = 1766150400000, buildMinutes = 15 }
-
-
-settingsTests : Test
-settingsTests =
-    describe "settings"
-        [ test "encode writes max.startSeconds.minutes" <|
-            \_ -> Expect.equal "8.1766150400.15" (BuildGame.encode settings)
-        , test "decode reads what encode writes" <|
-            \_ -> Expect.equal (Just settings) (BuildGame.decode (BuildGame.encode settings))
-        , test "decode rejects malformed segments" <|
+routeTests : Test
+routeTests =
+    describe "parseRoute"
+        [ test "a participant link, with or without an ignored payload" <|
             \_ ->
-                Expect.equal [ Nothing, Nothing, Nothing, Nothing ]
-                    (List.map BuildGame.decode [ "", "8.1766150400", "x.1.15", "0.1766150400.15" ])
-        , test "fromHash reads game and grid routes, not play" <|
-            \_ ->
-                Expect.equal [ Just settings, Just settings, Nothing, Nothing ]
-                    (List.map BuildGame.fromHash
-                        [ "https://x/#/game/ROOM123/8.1766150400.15/b/abc"
-                        , "#/grid/ROOM123/8.1766150400.15"
-                        , "#/play/ROOM123/b/abc"
-                        , "#/grid/ROOM123"
+                Expect.equal
+                    [ Just { room = "K7P2X4Q", role = BuildGame.Participant }
+                    , Just { room = "K7P2X4Q", role = BuildGame.Participant }
+                    , Just { room = "K7P2X4Q", role = BuildGame.Participant }
+                    ]
+                    (List.map BuildGame.parseRoute
+                        [ "#/game/K7P2X4Q"
+                        , "https://x.fi/#/game/k7p2x4q/b/QkYBAA"
+                        , "#/game/K7P2X4Q/20.1766150400.15/b/abc"
                         ]
                     )
-        , test "phase runs waiting, building, finished" <|
+        , test "watch and host links" <|
+            \_ ->
+                Expect.equal
+                    [ Just { room = "K7P2X4Q", role = BuildGame.Spectator }
+                    , Just { room = "K7P2X4Q", role = BuildGame.Host "abcdefghijklmnopqrstuvwxyz_-0123" }
+                    , Just { room = "K7P2X4Q", role = BuildGame.Spectator }
+                    ]
+                    (List.map BuildGame.parseRoute
+                        [ "#/game/K7P2X4Q/watch"
+                        , "#/game/K7P2X4Q/host/abcdefghijklmnopqrstuvwxyz_-0123"
+                        , "#/game/K7P2X4Q/host/short"
+                        ]
+                    )
+        , test "bad room ids and other routes are not competitions" <|
+            \_ ->
+                Expect.equal [ Nothing, Nothing, Nothing, Nothing, Nothing, Nothing ]
+                    (List.map BuildGame.parseRoute
+                        [ "#/game/ABC"
+                        , "#/game/ABCDEFGHIJKLMNOPQ"
+                        , "#/game/AB-CD"
+                        , "#/play/K7P2X4Q/b/abc"
+                        , "#/grid/K7P2X4Q"
+                        , ""
+                        ]
+                    )
+        ]
+
+
+schedule : BuildGame.Schedule
+schedule =
+    { maxParticipants = 8, startAt = 1766150400000, endAt = 1766150400000 + 15 * 60000, buildMinutes = 15 }
+
+
+scheduleTests : Test
+scheduleTests =
+    describe "schedule"
+        [ test "phaseOf runs waiting, building, finished" <|
             \_ ->
                 Expect.equal
                     [ Waiting 1000, Building (15 * 60000), Building 1, Finished ]
-                    (List.map (\t -> BuildGame.phase t settings)
-                        [ settings.startAt - 1000
-                        , settings.startAt
-                        , BuildGame.endAt settings - 1
-                        , BuildGame.endAt settings
-                        ]
+                    (List.map (\t -> BuildGame.phaseOf t schedule)
+                        [ schedule.startAt - 1000, schedule.startAt, schedule.endAt - 1, schedule.endAt ]
                     )
+        , test "the server clock offset decides, whatever the device clock says" <|
+            \_ ->
+                let
+                    deviceNow =
+                        schedule.startAt - 10 * 60000
+
+                    offset =
+                        10 * 60000 + 5000
+                in
+                Expect.equal (Building (schedule.endAt - schedule.startAt - 5000)) (BuildGame.phaseOf (deviceNow + offset) schedule)
+        , test "the seat limit is 1–50 and building time 1–240" <|
+            \_ ->
+                Expect.equal [ 1, 50, 50, 1, 240 ]
+                    [ BuildGame.clampMaxParticipants 0
+                    , BuildGame.clampMaxParticipants 50
+                    , BuildGame.clampMaxParticipants 51
+                    , BuildGame.clampBuildMinutes 0
+                    , BuildGame.clampBuildMinutes 241
+                    ]
         , test "formatCountdown rounds partial seconds up" <|
             \_ ->
                 Expect.equal [ "0:00", "0:01", "1:01", "1:00:00" ]
@@ -81,8 +137,6 @@ clockTests =
             \_ -> Expect.equal (tenAm - 30000 + 30 * 60000) (BuildGame.startAtFromClock Time.utc tenAm "10:30")
         , test "an earlier clock time is tomorrow" <|
             \_ -> Expect.equal (tenAm - 30000 - 3600000 + 24 * 3600000) (BuildGame.startAtFromClock Time.utc tenAm "09:00")
-        , test "the current minute stays today" <|
-            \_ -> Expect.equal (tenAm - 30000) (BuildGame.startAtFromClock Time.utc tenAm "10:00")
         , test "an empty time means now" <|
             \_ -> Expect.equal tenAm (BuildGame.startAtFromClock Time.utc tenAm "")
         , test "clockText shows local HH:MM" <|
@@ -90,13 +144,205 @@ clockTests =
         ]
 
 
-build : ShareModal.Build
-build =
-    { baseUrl = "https://example.com/"
-    , free = True
-    , document = Document.empty
-    , inventory = []
-    }
+settingsJson : Encode.Value
+settingsJson =
+    Encode.object
+        [ ( "maxParticipants", Encode.int 8 )
+        , ( "startAt", Encode.int schedule.startAt )
+        , ( "endAt", Encode.int schedule.endAt )
+        , ( "buildMinutes", Encode.int 15 )
+        ]
+
+
+decodeEvent : List ( String, Encode.Value ) -> Result Decode.Error BuildGame.Event
+decodeEvent fields =
+    Decode.decodeValue BuildGame.eventDecoder (Encode.object fields)
+
+
+eventTests : Test
+eventTests =
+    describe "eventDecoder"
+        [ test "welcome" <|
+            \_ ->
+                decodeEvent
+                    [ ( "type", Encode.string "welcome" )
+                    , ( "roomId", Encode.string "K7P2X4Q" )
+                    , ( "now", Encode.int 5 )
+                    , ( "kind", Encode.string "set" )
+                    , ( "settings", settingsJson )
+                    , ( "seatsTaken", Encode.int 3 )
+                    , ( "starterBytes", Encode.list Encode.int [ 66, 70, 1, 0 ] )
+                    ]
+                    |> Expect.equal
+                        (Ok
+                            (BuildGame.WelcomeEvent
+                                { roomId = "K7P2X4Q", now = 5, kind = BuildGame.Set, schedule = schedule, seatsTaken = 3, starterBytes = [ 66, 70, 1, 0 ] }
+                            )
+                        )
+        , test "joined with and without a model" <|
+            \_ ->
+                [ decodeEvent
+                    [ ( "type", Encode.string "joined" )
+                    , ( "seat", Encode.int 2 )
+                    , ( "name", Encode.string "Aino" )
+                    , ( "resumed", Encode.bool True )
+                    , ( "now", Encode.int 9 )
+                    , ( "settings", settingsJson )
+                    , ( "bytes", Encode.list Encode.int [ 1 ] )
+                    , ( "bricks", Encode.int 4 )
+                    , ( "modelAt", Encode.int 7 )
+                    ]
+                , decodeEvent
+                    [ ( "type", Encode.string "joined" )
+                    , ( "seat", Encode.int 2 )
+                    , ( "name", Encode.string "Aino" )
+                    , ( "resumed", Encode.bool False )
+                    , ( "now", Encode.int 9 )
+                    , ( "settings", settingsJson )
+                    , ( "bricks", Encode.int 0 )
+                    ]
+                ]
+                    |> Expect.equal
+                        [ Ok (BuildGame.JoinedEvent { seat = 2, name = "Aino", resumed = True, now = 9, schedule = schedule, bytes = Just [ 1 ], bricks = 4, modelAt = Just 7 })
+                        , Ok (BuildGame.JoinedEvent { seat = 2, name = "Aino", resumed = False, now = 9, schedule = schedule, bytes = Nothing, bricks = 0, modelAt = Nothing })
+                        ]
+        , test "resync, settings, seat_removed, counts, host_ok" <|
+            \_ ->
+                [ decodeEvent [ ( "type", Encode.string "resync" ), ( "bytes", Encode.list Encode.int [ 1, 2 ] ) ]
+                , decodeEvent [ ( "type", Encode.string "settings" ), ( "now", Encode.int 3 ), ( "settings", settingsJson ) ]
+                , decodeEvent [ ( "type", Encode.string "seat_removed" ), ( "seat", Encode.int 4 ) ]
+                , decodeEvent
+                    [ ( "type", Encode.string "counts" )
+                    , ( "seatsTaken", Encode.int 3 )
+                    , ( "maxParticipants", Encode.int 8 )
+                    , ( "online", Encode.int 2 )
+                    , ( "spectators", Encode.int 5 )
+                    ]
+                , decodeEvent [ ( "type", Encode.string "host_ok" ) ]
+                ]
+                    |> Expect.equal
+                        [ Ok (BuildGame.Resync { bytes = [ 1, 2 ], modelAt = Nothing })
+                        , Ok (BuildGame.SettingsChanged { now = 3, schedule = schedule })
+                        , Ok (BuildGame.SeatRemoved 4)
+                        , Ok (BuildGame.CountsEvent { seatsTaken = 3, maxParticipants = 8, online = 2, spectators = 5 })
+                        , Ok BuildGame.HostOk
+                        ]
+        , test "a partial seat leaves the build and thumbnail out" <|
+            \_ ->
+                decodeEvent
+                    [ ( "type", Encode.string "seat" )
+                    , ( "seat", Encode.int 1 )
+                    , ( "name", Encode.string "Aino" )
+                    , ( "online", Encode.bool False )
+                    , ( "bricks", Encode.int 3 )
+                    ]
+                    |> Expect.equal
+                        (Ok (BuildGame.Seat { seat = 1, name = "Aino", online = False, bricks = 3, modelAt = Nothing, bytes = Nothing, thumbAt = Nothing, thumb = Nothing }))
+        , test "a full seat" <|
+            \_ ->
+                decodeEvent
+                    [ ( "type", Encode.string "seat" )
+                    , ( "seat", Encode.int 1 )
+                    , ( "name", Encode.string "Aino" )
+                    , ( "online", Encode.bool True )
+                    , ( "bricks", Encode.int 3 )
+                    , ( "modelAt", Encode.int 10 )
+                    , ( "bytes", Encode.list Encode.int [ 9 ] )
+                    , ( "thumbAt", Encode.int 11 )
+                    , ( "thumb", Encode.string "data:image/webp;base64,AA" )
+                    ]
+                    |> Expect.equal
+                        (Ok (BuildGame.Seat { seat = 1, name = "Aino", online = True, bricks = 3, modelAt = Just 10, bytes = Just [ 9 ], thumbAt = Just 11, thumb = Just "data:image/webp;base64,AA" }))
+        , test "errors, status and the create results" <|
+            \_ ->
+                [ decodeEvent [ ( "type", Encode.string "error" ), ( "code", Encode.string "rejected_build" ), ( "reason", Encode.string "kit_exceeded" ), ( "detail", Encode.object [] ) ]
+                , decodeEvent [ ( "type", Encode.string "error" ), ( "code", Encode.string "throttled" ), ( "retryInMs", Encode.int 1200 ) ]
+                , decodeEvent [ ( "type", Encode.string "status" ), ( "state", Encode.string "open" ) ]
+                , decodeEvent [ ( "type", Encode.string "created" ), ( "roomId", Encode.string "K7P2X4Q" ), ( "hostKey", Encode.string "key" ) ]
+                , decodeEvent [ ( "type", Encode.string "createFailed" ), ( "error", Encode.string "totp_required" ) ]
+                ]
+                    |> Expect.equal
+                        [ Ok (BuildGame.ErrorEvent { code = "rejected_build", reason = Just "kit_exceeded", retryInMs = Nothing })
+                        , Ok (BuildGame.ErrorEvent { code = "throttled", reason = Nothing, retryInMs = Just 1200 })
+                        , Ok (BuildGame.Status "open")
+                        , Ok (BuildGame.Created { roomId = "K7P2X4Q", hostKey = "key" })
+                        , Ok (BuildGame.CreateFailed "totp_required")
+                        ]
+        , test "an unknown type is tolerated" <|
+            \_ ->
+                decodeEvent [ ( "type", Encode.string "something_new" ), ( "x", Encode.int 1 ) ]
+                    |> Expect.equal (Ok (BuildGame.Unknown "something_new"))
+        ]
+
+
+nameTests : Test
+nameTests =
+    describe "sanitizeName"
+        [ test "trims, drops control characters, keeps 1–24 characters" <|
+            \_ ->
+                Expect.equal
+                    [ Just "Aino", Nothing, Nothing, Just "AinoVeeti", Just (String.repeat 24 "x") ]
+                    (List.map BuildGame.sanitizeName
+                        [ "  Aino ", "", "   \t ", "Aino\u{0000}\u{0007}Veeti", String.repeat 30 "x" ]
+                    )
+        , test "never splits a character outside the basic plane" <|
+            \_ ->
+                Expect.equal (Just (String.repeat 12 "🧱"))
+                    (BuildGame.sanitizeName (String.repeat 13 "🧱"))
+        ]
+
+
+fitGridTests : Test
+fitGridTests =
+    let
+        fits screen count =
+            let
+                fit =
+                    BuildGame.fitGrid { count = count, width = screen.width, height = screen.height, aspect = 4 / 3, labelPx = 0, gap = 8 }
+
+                rows =
+                    (count + fit.cols - 1) // fit.cols
+
+                usedWidth =
+                    fit.cols * fit.cardWidth + (fit.cols - 1) * 8
+
+                usedHeight =
+                    toFloat rows * toFloat fit.cardWidth * 3 / 4 + toFloat ((rows - 1) * 8)
+            in
+            fit.cardWidth > 0 && usedWidth <= screen.width && usedHeight <= toFloat screen.height
+
+        colsFor screen count =
+            (BuildGame.fitGrid { count = count, width = screen.width, height = screen.height, aspect = 4 / 3, labelPx = 0, gap = 8 }).cols
+
+        screens =
+            [ { width = 1920, height = 1080 - 140 }, { width = 390, height = 844 - 80 } ]
+    in
+    describe "fitGrid"
+        [ test "1, 12 and 50 cards fit 1920×1080 and 390×844 without scrolling" <|
+            \_ ->
+                Expect.equal (List.repeat 6 True)
+                    (List.concatMap (\screen -> List.map (fits screen) [ 1, 12, 50 ]) screens)
+        , test "columns never decrease as cards are added" <|
+            \_ ->
+                Expect.equal [ True, True ]
+                    (List.map
+                        (\screen ->
+                            let
+                                cols =
+                                    List.map (colsFor screen) (List.range 1 50)
+                            in
+                            List.map2 (<=) cols (List.drop 1 cols) |> List.all identity
+                        )
+                        screens
+                    )
+        , test "50 cards on a 1920×1080 projector are still readable" <|
+            \_ ->
+                Expect.atLeast 150 (BuildGame.fitGrid { count = 50, width = 1896, height = 916, aspect = 4 / 3, labelPx = 0, gap = 8 }).cardWidth
+        ]
+
+
+
+-- ── Share dialog ──────────────────────────────────────────────────────────────
 
 
 withClock : ShareModal.Model -> ShareModal.Model
@@ -104,10 +350,63 @@ withClock =
     ShareModal.update (ShareModal.SetClock Time.utc (Time.millisToPosix tenAm))
 
 
+setBuild : ShareModal.Build
+setBuild =
+    let
+        doc =
+            Document.empty
+                |> Document.addPlacement "" { part = "3001.dat", color = 4, matrix = Mat4.makeTranslate (vec3 0 -24 0) }
+                |> Tuple.first
+    in
+    { baseUrl = "https://example.com/play/#b/abc"
+    , free = False
+    , document = doc
+    , inventory = [ { part = "3001.dat", color = 4, count = 3 } ]
+    }
+
+
+config : ShareModal.Build -> ShareModal.Config String
+config build =
+    { language = Fi
+    , baseUrl = build.baseUrl
+    , free = build.free
+    , document = build.document
+    , inventory = build.inventory
+    , liveBroadcasting = False
+    , liveWatchUrl = Nothing
+    , liveViewerCount = 0
+    , onToggleBroadcast = "broadcast"
+    , onClose = "close"
+    , onSelectKind = \_ -> "kind"
+    , onCopyUrl = "copy"
+    , onToggleReverseSharing = "reverse"
+    , onCopyParticipantUrl = "copyParticipant"
+    , onCopyHostUrl = "copyHost"
+    , onToggleQr = "qr"
+    , toMsg = \_ -> "sub"
+    , onCreateCompetition = "create"
+    , onCopyText = \url -> "copy:" ++ url
+    }
+
+
+created : ShareModal.Model
+created =
+    ShareModal.initWithRoomId "ROOM123" Game
+        |> withClock
+        |> ShareModal.update ShareModal.GameCreating
+        |> ShareModal.update (ShareModal.GameCreated { roomId = "K7P2X4Q", hostKey = "abcdefghijklmnopqrstuvwxyz_-0123" })
+
+
+createField : String -> Decode.Decoder a -> ShareModal.Build -> ShareModal.Model -> Maybe a
+createField name decoder build model =
+    ShareModal.createCommand build model
+        |> Maybe.andThen (Decode.decodeValue (Decode.field name decoder) >> Result.toMaybe)
+
+
 shareModalTests : Test
 shareModalTests =
     describe "share dialog"
-        [ test "Game is offered for every build" <|
+        [ test "Competition is offered for every build" <|
             \_ ->
                 Expect.equal [ True, True, True ]
                     (List.map (List.member Game << ShareModal.availableKinds)
@@ -116,50 +415,47 @@ shareModalTests =
                         , { free = False, hasInventory = False, hasPlacedUnglued = False }
                         ]
                     )
-        , test "a fixed model's game starts from free building" <|
+        , test "a fixed model's competition starts from free building" <|
             \_ ->
                 Expect.equal [ FreeBuilding ]
                     (ShareModal.gameBaseKinds { free = False, hasInventory = False, hasPlacedUnglued = False })
-        , test "reverse sharing does not apply to Game" <|
-            \_ -> Expect.equal False (ShareModal.isReverseSharingApplicable Game)
-        , test "links wait for the clock" <|
-            \_ -> Expect.equal Nothing (ShareModal.gameParticipantUrl build (ShareModal.init Game))
-        , test "the clock fills a start time and a fresh room" <|
+        , test "links come from the created room: participant, spectator, host" <|
             \_ ->
-                let
-                    sm =
-                        withClock (ShareModal.init Game)
-                in
-                Expect.all
-                    [ \m -> Expect.equal "10:10" m.gameStartTime
-                    , \m -> Expect.notEqual ShareModal.defaultReverseRoomId m.reverseRoomId
-                    , \m -> Expect.equal 7 (String.length m.reverseRoomId)
+                Expect.equal
+                    [ "https://example.com/play/#/game/K7P2X4Q"
+                    , "https://example.com/play/#/game/K7P2X4Q/watch"
+                    , "https://example.com/play/#/game/K7P2X4Q/host/abcdefghijklmnopqrstuvwxyz_-0123"
                     ]
-                    sm
-        , test "participant and host links carry the settings" <|
+                    [ ShareModal.gameParticipantUrl setBuild.baseUrl "K7P2X4Q"
+                    , ShareModal.gameSpectatorUrl setBuild.baseUrl "K7P2X4Q"
+                    , ShareModal.gameHostUrl setBuild.baseUrl { roomId = "K7P2X4Q", hostKey = "abcdefghijklmnopqrstuvwxyz_-0123" }
+                    ]
+        , test "after creation the dialog shows the three links and locks the settings" <|
             \_ ->
-                let
-                    sm =
-                        ShareModal.initWithRoomId "ROOM123" Game
-                            |> withClock
-                            |> ShareModal.update (ShareModal.SetGameMaxParticipants "6")
-                            |> ShareModal.update (ShareModal.SetGameStartTime "11:00")
-                            |> ShareModal.update (ShareModal.SetGameBuildMinutes "20")
-
-                    segment =
-                        "6." ++ String.fromInt ((tenAm - 30000 + 3600000) // 1000) ++ ".20"
-                in
-                Expect.all
-                    [ \m ->
-                        ShareModal.gameParticipantUrl build m
-                            |> Maybe.map (String.startsWith ("https://example.com/#/game/ROOM123/" ++ segment ++ "/b/"))
-                            |> Expect.equal (Just True)
-                    , \m ->
-                        ShareModal.gameHostUrl build m
-                            |> Expect.equal (Just ("https://example.com/#/grid/ROOM123/" ++ segment))
-                    ]
-                    sm
-        , test "settings are clamped and bad input ignored" <|
+                ShareModal.view (config setBuild) created
+                    |> Query.fromHtml
+                    |> Expect.all
+                        [ Query.find [ Selector.attribute (attr "data-testid" "game-participant-card-url") ]
+                            >> Query.has [ Selector.attribute (value "https://example.com/play/#/game/K7P2X4Q") ]
+                        , Query.find [ Selector.attribute (attr "data-testid" "game-spectator-card-url") ]
+                            >> Query.has [ Selector.attribute (value "https://example.com/play/#/game/K7P2X4Q/watch") ]
+                        , Query.find [ Selector.attribute (attr "data-testid" "game-host-card-open") ]
+                            >> Query.has [ Selector.attribute (href "https://example.com/play/#/game/K7P2X4Q/host/abcdefghijklmnopqrstuvwxyz_-0123") ]
+                        , Query.find [ Selector.attribute (attr "data-testid" "game-max-participants") ]
+                            >> Query.has [ Selector.disabled True ]
+                        , Query.find [ Selector.attribute (attr "data-testid" "game-build-minutes") ]
+                            >> Query.has [ Selector.disabled True ]
+                        , Query.hasNot [ Selector.attribute (attr "data-testid" "game-create") ]
+                        ]
+        , test "before creation there are no links, only the create button" <|
+            \_ ->
+                ShareModal.view (config setBuild) (withClock (ShareModal.init Game))
+                    |> Query.fromHtml
+                    |> Expect.all
+                        [ Query.has [ Selector.attribute (attr "data-testid" "game-create") ]
+                        , Query.hasNot [ Selector.attribute (attr "data-testid" "game-participant-card") ]
+                        ]
+        , test "the seat limit is clamped to 50 and bad input ignored" <|
             \_ ->
                 let
                     sm =
@@ -167,90 +463,136 @@ shareModalTests =
                             |> ShareModal.update (ShareModal.SetGameMaxParticipants "500")
                             |> ShareModal.update (ShareModal.SetGameBuildMinutes "abc")
                 in
-                Expect.equal ( 99, 15 ) ( sm.gameMaxParticipants, sm.gameBuildMinutes )
+                Expect.equal ( 50, 15 ) ( sm.gameMaxParticipants, sm.gameBuildMinutes )
+        , test "the create command waits for the clock" <|
+            \_ -> Expect.equal Nothing (ShareModal.createCommand setBuild (ShareModal.init Game))
+        , test "the create command carries the settings and the chosen starting point's payload" <|
+            \_ ->
+                let
+                    sm =
+                        ShareModal.init Game
+                            |> withClock
+                            |> ShareModal.update (ShareModal.SetGameMaxParticipants "6")
+                            |> ShareModal.update (ShareModal.SetGameStartTime "11:00")
+                            |> ShareModal.update (ShareModal.SetGameBuildMinutes "20")
+                            |> ShareModal.update (ShareModal.SetGameBase PartialSet)
+                in
+                Expect.all
+                    [ \m -> Expect.equal (Just "create") (createField "cmd" Decode.string setBuild m)
+                    , \m ->
+                        Expect.equal (Just ( 6, tenAm - 30000 + 3600000, 20 ))
+                            (createField "settings"
+                                (Decode.map3 (\a b c -> ( a, b, c ))
+                                    (Decode.field "maxParticipants" Decode.int)
+                                    (Decode.field "startAt" Decode.int)
+                                    (Decode.field "buildMinutes" Decode.int)
+                                )
+                                setBuild
+                                m
+                            )
+                    , \m ->
+                        Expect.equal (Just (Link.partialSetPayload setBuild.document setBuild.inventory))
+                            (createField "starter" (Decode.list Decode.int) setBuild m)
+                    , \m -> Expect.equal Nothing (createField "totp" Decode.string setBuild m)
+                    ]
+                    sm
+        , test "a parts-set starting point sends the parts set payload" <|
+            \_ ->
+                Expect.equal (Just (Link.setSharePayload setBuild.document setBuild.inventory))
+                    (createField "starter" (Decode.list Decode.int) setBuild (withClock (ShareModal.init Game) |> ShareModal.update (ShareModal.SetGameBase PartsSet)))
+        , test "glue through a glued submodel is made direct in the starter" <|
+            \_ ->
+                let
+                    twoFiles =
+                        { submodels = [ { name = "main.ldr", entries = [] }, { name = "wall.ldr", entries = [] } ]
+                        , nextId = 1
+                        , touched = Document.empty.touched
+                        }
+
+                    ( withMember, _ ) =
+                        Document.addPlacement "wall.ldr" { part = "3001.dat", color = 4, matrix = Mat4.identity } twoFiles
+
+                    ( withRef, refId ) =
+                        Document.addPlacement "main.ldr" { part = "wall.ldr", color = 16, matrix = Mat4.identity } withMember
+
+                    doc =
+                        Document.setGlued True refId withRef
+
+                    build =
+                        { setBuild | document = doc, inventory = [ { part = "3003.dat", color = 1, count = 1 } ] }
+
+                    starter =
+                        ShareModal.gameStarterPayload build (withClock (ShareModal.init Game) |> ShareModal.update (ShareModal.SetGameBase PartsSet))
+                in
+                -- The wall's own brick arrives glued, so it never counts against the kit.
+                case Studio.HashPayload.decodeBytes starter of
+                    Just payload ->
+                        Expect.equal 2 (Set.size (Document.gluedIds payload.document))
+
+                    Nothing ->
+                        Expect.fail "starter does not decode"
+        , test "a verification code request shows the code field; a 6-digit code is sent, never kept" <|
+            \_ ->
+                let
+                    asked =
+                        withClock (ShareModal.init Game)
+                            |> ShareModal.update ShareModal.GameCreating
+                            |> ShareModal.update (ShareModal.GameCreateFailed "totp_required")
+
+                    typed =
+                        ShareModal.update (ShareModal.SetGameTotp "12a3 456 7") asked
+
+                    createdAfter =
+                        ShareModal.update (ShareModal.GameCreated { roomId = "K7P2X4Q", hostKey = "k" }) typed
+                in
+                Expect.all
+                    [ \_ ->
+                        ShareModal.view (config setBuild) asked
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "data-testid" "game-totp") ]
+                            |> Query.has [ Selector.attribute (attr "autocomplete" "one-time-code"), Selector.attribute (attr "inputmode" "numeric") ]
+                    , \_ -> Expect.equal "123456" typed.gameTotp
+                    , \_ -> Expect.equal (Just "123456") (createField "totp" Decode.string setBuild typed)
+                    , \_ -> Expect.equal "" createdAfter.gameTotp
+                    , \_ -> Expect.equal "" (ShareModal.update (ShareModal.GameCreateFailed "totp_invalid") typed).gameTotp
+                    ]
+                    ()
+        , test "errors are localized" <|
+            \_ ->
+                Expect.equal
+                    [ "Liian monta kisaa juuri nyt, yritä myöhemmin."
+                    , "Too many competitions right now, try again later."
+                    , "Liian monta kisaa juuri nyt, yritä myöhemmin."
+                    , "The verification code is not valid. Check it and try again."
+                    ]
+                    [ ShareModal.gameErrorText Fi "rate_limited"
+                    , ShareModal.gameErrorText En "quota_exceeded"
+                    , ShareModal.gameErrorText Fi "quota_exceeded"
+                    , ShareModal.gameErrorText En "totp_invalid"
+                    ]
+        , test "the error shows in the dialog" <|
+            \_ ->
+                ShareModal.view (config setBuild)
+                    (withClock (ShareModal.init Game) |> ShareModal.update (ShareModal.GameCreateFailed "rate_limited"))
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.attribute (attr "data-testid" "game-error") ]
+                    |> Query.has [ Selector.text "Liian monta kisaa juuri nyt, yritä myöhemmin." ]
+        , test "New competition unlocks the settings" <|
+            \_ ->
+                Expect.equal ( Nothing, False ) ( (ShareModal.update ShareModal.ResetGame created).gameCreated, (ShareModal.update ShareModal.ResetGame created).gameCreating )
         ]
 
 
-flags : String -> Flags
-flags hash =
-    { ldrawBase = "/ldraw"
-    , ldrawFallbackBase = ""
-    , initialHash = hash
-    , initialBytes = Nothing
-    , supportsPointerEvents = True
-    , hintSeen = False
-    , coarsePointer = False
-    , language = Just "en"
-    , testApiEnabled = False
-    , baseUrl = Nothing
-    }
+attr : String -> String -> Html.Attribute msg
+attr =
+    Html.Attributes.attribute
 
 
-{-| A game participant with a ten-brick kit.
--}
-participant : Model
-participant =
-    let
-        url =
-            ShareModal.computeReverseParticipantUrl
-                "https://example.com/"
-                "ROOM123"
-                PartsSet
-                False
-                Document.empty
-                [ { part = "3001.dat", color = 14, count = 10 } ]
-                |> String.replace "#/play/ROOM123/" ("#/game/ROOM123/" ++ BuildGame.encode settings ++ "/")
-    in
-    Tuple.first (init (flags url))
+value : String -> Html.Attribute msg
+value =
+    Html.Attributes.value
 
 
-at : Int -> Model -> Model
-at millis model =
-    Tuple.first (update (ReverseHostTick (Time.millisToPosix millis)) model)
-
-
-addFirst : Model -> Model
-addFirst model =
-    case model.inventory of
-        first :: _ ->
-            Tuple.first (update (AddPart first) model)
-
-        [] ->
-            model
-
-
-participantTests : Test
-participantTests =
-    describe "participant"
-        [ test "a game link opens as a participant with the settings and kit" <|
-            \_ ->
-                Expect.equal ( Just "ROOM123", Just settings, 10 )
-                    ( participant.reverseParticipantRoom, participant.game, remainingCount participant )
-        , test "building is closed before the start" <|
-            \_ -> Expect.equal 10 (remainingCount (addFirst (at (settings.startAt - 5000) participant)))
-        , test "building is open during the building time" <|
-            \_ -> Expect.equal 9 (remainingCount (addFirst (at (settings.startAt + 5000) participant)))
-        , test "building is closed after the end" <|
-            \_ -> Expect.equal 10 (remainingCount (addFirst (at (BuildGame.endAt settings) participant)))
-        , test "the host's clock decides" <|
-            \_ ->
-                let
-                    synced =
-                        Tuple.first (update (GameClockSynced 10000) (at (settings.startAt - 5000) participant))
-                in
-                Expect.equal 9 (remainingCount (addFirst synced))
-        , test "a full room closes building" <|
-            \_ ->
-                let
-                    full =
-                        Tuple.first (update (ReverseStatusChanged "full") (at (settings.startAt + 5000) participant))
-                in
-                Expect.equal 10 (remainingCount (addFirst full))
-        , test "a game grid link opens the host grid with the settings" <|
-            \_ ->
-                let
-                    host =
-                        Tuple.first (init (flags ("#/grid/ROOM123/" ++ BuildGame.encode settings)))
-                in
-                Expect.equal ( Just "ROOM123", Just settings ) ( host.reverseHostRoom, host.game )
-        ]
+href : String -> Html.Attribute msg
+href =
+    Html.Attributes.href

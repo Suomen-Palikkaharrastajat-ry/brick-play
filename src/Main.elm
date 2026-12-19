@@ -107,7 +107,9 @@ import Base64
 import Browser
 import Browser.Dom
 import Browser.Events
+import BuildGame
 import Bytes exposing (Bytes)
+import Competition exposing (Competition)
 import Data
 import Dict exposing (Dict)
 import EmbeddedParts
@@ -139,6 +141,7 @@ import Math.Matrix4 as Mat4
 import Math.Vector3 as Vec3 exposing (Vec3)
 import Ports
 import Process
+import QRCode
 import Render.Camera as Camera
 import Render.Style as Style
 import Ring
@@ -159,6 +162,7 @@ import Studio.PartSearch as PartSearch
 import Studio.Shortcuts as StudioShortcuts exposing (TurnDirection(..))
 import Studio.Step exposing (StepSize(..))
 import Studio.UrlPayload as UrlPayload exposing (PartKitItem)
+import Svg.Attributes
 import Task
 import Technic.Animation as Animation exposing (Animated)
 import Technic.Catalog as Catalog
@@ -191,6 +195,8 @@ type alias Flags =
     , language : Maybe String
     , testApiEnabled : Bool
     , baseUrl : Maybe String
+    , playerName : Maybe String
+    , competition : Maybe { roomId : String, role : String }
     }
 
 
@@ -260,6 +266,7 @@ type alias Model =
     , reverseHostRoom : Maybe String
     , participants : Dict String Participant
     , inspectedParticipant : Maybe String
+    , competition : Maybe Competition
     , nowMillis : Int
     , motorSpeed : Float
     , requestedMotorIndex : Maybe Int
@@ -484,6 +491,20 @@ type Msg
     | ReverseParticipantLeft String
     | ReverseParticipantLeftAt String Int
     | ReverseHostTick Time.Posix
+    | CompetitionEvent Decode.Value
+    | CompetitionClock Int Time.Posix
+    | CompetitionTick Time.Posix
+    | NameDraftChanged String
+    | SubmitName
+    | KickSeat Int
+    | ConfirmKick (Maybe Int)
+    | StartNow
+    | EndNow
+    | TogglePresentation
+    | ExitPresentation
+    | InspectSeat (Maybe Int)
+    | CreateCompetition
+    | CopyText String
     | InspectParticipant (Maybe String)
     | RemoveParticipant String
     | DismissToast Int
@@ -724,7 +745,43 @@ pushReverseSnapshotFor m =
 init : Flags -> ( Model, Cmd Msg )
 init flags =
     let
+        competitionRoute =
+            case flags.competition of
+                Just c ->
+                    Just
+                        { room = String.toUpper c.roomId
+                        , role =
+                            if c.role == "participant" then
+                                Competition.Participant
+
+                            else
+                                Competition.Spectator
+                        }
+
+                Nothing ->
+                    BuildGame.parseRoute flags.initialHash
+                        |> Maybe.map
+                            (\route ->
+                                { room = route.room
+                                , role =
+                                    if route.role == BuildGame.Participant then
+                                        Competition.Participant
+
+                                    else
+                                        Competition.Spectator
+                                }
+                            )
+
         ( rawDoc, free, inventory ) =
+            -- A competition's board and kit come from the server (`applyPayload`
+            -- on `welcome` / `joined`); whatever the URL carries is ignored.
+            if competitionRoute /= Nothing then
+                ( Document.empty, True, [] )
+
+            else
+                urlBoard
+
+        urlBoard =
             case flags.initialBytes |> Maybe.andThen HashPayload.decodeBytes of
                 Just binaryPayload ->
                     let
@@ -931,10 +988,12 @@ init flags =
 
                 else
                     ""
-            , participantName = ""
+            , participantName = Maybe.withDefault "" flags.playerName
             , reverseHostRoom = rHostRoom
             , participants = Dict.empty
             , inspectedParticipant = Nothing
+            , competition =
+                Maybe.map (\route -> Competition.init route.room route.role (Maybe.withDefault "" flags.playerName)) competitionRoute
             , nowMillis = 0
             , motorSpeed = motorRpm
             , requestedMotorIndex = Nothing
@@ -970,6 +1029,12 @@ init flags =
 
                         Nothing ->
                             []
+                   )
+                ++ (if competitionRoute /= Nothing then
+                        [ Task.perform CompetitionTick Time.now ]
+
+                    else
+                        []
                    )
     in
     ( withTechnicSettings (withTidy initialModel)
@@ -1611,8 +1676,25 @@ asks for the pictures of its new parts when the parts it lists change.
 updateApp : Msg -> Model -> ( Model, Cmd Msg )
 updateApp msg model =
     let
-        ( next, cmd ) =
+        ( stepped, cmd ) =
             step msg model
+
+        -- A competition participant's board stays as it is outside building
+        -- time, whichever path tried to edit it; only the server's own
+        -- messages (`applyPayload`) replace it.
+        next =
+            if competitionLocked model && not (isCompetitionMsg msg) && stepped.studio.document /= model.studio.document then
+                let
+                    steppedStudio =
+                        stepped.studio
+                in
+                { stepped
+                    | studio = { steppedStudio | document = model.studio.document }
+                    , inventory = model.inventory
+                }
+
+            else
+                stepped
 
         settled =
             settle model next
@@ -1667,10 +1749,25 @@ updateApp msg model =
                 Nothing ->
                     Cmd.none
 
+        -- A seated participant's edits go to the server (camera moves do not:
+        -- only document changes count).
+        competitionCmd =
+            if
+                not (isCompetitionMsg msg)
+                    && competitionSeated settled
+                    && not (competitionLocked settled)
+                    && settled.studio.document
+                    /= model.studio.document
+            then
+                competitionModelCmd False settled
+
+            else
+                Cmd.none
+
         ( hinted, hintCmd ) =
             withHint settled
     in
-    ( hinted, Cmd.batch [ cmd, dockCmd, hashCmd, liveCmd, liveAnimationCmd, reverseSnapshotCmd, hintCmd ] )
+    ( hinted, Cmd.batch [ cmd, dockCmd, hashCmd, liveCmd, liveAnimationCmd, reverseSnapshotCmd, competitionCmd, hintCmd ] )
 
 
 {-| Handle the opt-in dev browser bridge. `dragLDraw` projects world-space
@@ -2188,7 +2285,7 @@ step msg model =
             ( model, Cmd.none )
 
         StudioMsg studioMsg ->
-            if model.viewerRoom /= Nothing then
+            if model.viewerRoom /= Nothing || competitionLocked model || competitionWatching model then
                 let
                     ( nextStudio, studioCmd, _ ) =
                         Core.update studioMsg model.studio
@@ -2831,7 +2928,8 @@ step msg model =
                         }
             in
             ( syncKeyPause { model | menuOpen = False, shareModal = Just (ShareModal.init initialKind) }
-            , Cmd.none
+            , Task.map2 (\zone posix -> ShareModalMsg (ShareModal.SetClock zone posix)) Time.here Time.now
+                |> Task.perform identity
             )
 
         CloseShareModal ->
@@ -2850,7 +2948,7 @@ step msg model =
                                 , copiedParticipant = False
                                 , copiedHost = False
                                 , reverseSharing =
-                                    if kind == ShareModal.LivePreview then
+                                    if kind == ShareModal.LivePreview || kind == ShareModal.Game then
                                         False
 
                                     else
@@ -3232,6 +3330,114 @@ step msg model =
             , Cmd.none
             )
 
+        CompetitionEvent value ->
+            case Decode.decodeValue BuildGame.eventDecoder value of
+                Ok event ->
+                    competitionEvent event model
+
+                Err _ ->
+                    ( model, Cmd.none )
+
+        CompetitionClock serverTime posix ->
+            let
+                local =
+                    Time.posixToMillis posix
+            in
+            competitionTick local
+                { model | competition = Maybe.map (\c -> { c | clockOffset = serverTime - local }) model.competition }
+
+        CompetitionTick posix ->
+            competitionTick (Time.posixToMillis posix) model
+
+        NameDraftChanged draft ->
+            ( mapCompetition (\c -> { c | nameDraft = draft }) model, Cmd.none )
+
+        SubmitName ->
+            case Maybe.andThen (\c -> BuildGame.sanitizeName c.nameDraft) model.competition of
+                Just name ->
+                    ( mapCompetition (\c -> { c | nameDraft = name, status = Competition.Connecting }) model
+                    , competitionCommand "setName" [ ( "name", Encode.string name ) ]
+                    )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        KickSeat seat ->
+            ( mapCompetition (\c -> { c | confirmKick = Just seat }) model, Cmd.none )
+
+        ConfirmKick (Just seat) ->
+            ( mapCompetition (\c -> { c | confirmKick = Nothing }) model
+            , competitionCommand "kick" [ ( "seat", Encode.int seat ) ]
+            )
+
+        ConfirmKick Nothing ->
+            ( mapCompetition (\c -> { c | confirmKick = Nothing }) model, Cmd.none )
+
+        StartNow ->
+            ( model, competitionCommand "startNow" [] )
+
+        EndNow ->
+            ( model, competitionCommand "endNow" [] )
+
+        TogglePresentation ->
+            let
+                on =
+                    Maybe.map (not << .presentation) model.competition |> Maybe.withDefault False
+            in
+            ( mapCompetition (\c -> { c | presentation = on, inspected = Nothing }) model
+            , Cmd.batch
+                [ competitionCommand "fullscreen" [ ( "on", Encode.bool on ) ]
+                , Browser.Dom.getViewport
+                    |> Task.perform (\info -> WindowResized (round info.viewport.width) (round info.viewport.height))
+                ]
+            )
+
+        ExitPresentation ->
+            ( mapCompetition (\c -> { c | presentation = False }) model
+            , competitionCommand "fullscreen" [ ( "on", Encode.bool False ) ]
+            )
+
+        InspectSeat Nothing ->
+            ( mapCompetition (\c -> { c | inspected = Nothing }) model, Cmd.none )
+
+        InspectSeat (Just seat) ->
+            case model.competition |> Maybe.andThen (\c -> Dict.get seat c.seats) of
+                Just seatView ->
+                    showReadOnlyBuild seatView.bytes (mapCompetition (\c -> { c | inspected = Just seat }) model)
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        CreateCompetition ->
+            case model.shareModal of
+                Just sm ->
+                    case ShareModal.createCommand (shareBuild model) sm of
+                        Just command ->
+                            ( { model | shareModal = Just (ShareModal.update ShareModal.GameCreating sm) }
+                            , Ports.competitionCommand command
+                            )
+
+                        Nothing ->
+                            ( model, Cmd.none )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        CopyText url ->
+            let
+                ( toasted, toastCmd ) =
+                    showToast
+                        (case model.language of
+                            Fi ->
+                                "Linkki kopioitu"
+
+                            En ->
+                                "Link copied"
+                        )
+                        model
+            in
+            ( toasted, Cmd.batch [ Ports.copyTextToClipboard url, toastCmd ] )
+
         InspectParticipant maybeId ->
             case maybeId of
                 Just id ->
@@ -3369,6 +3575,15 @@ clear of every piece already placed.
 -}
 placePart : String -> Int -> String -> Model -> ( Model, Cmd Msg )
 placePart file color name model =
+    if competitionLocked model || competitionWatching model then
+        ( model, Cmd.none )
+
+    else
+        placePartNow file color name model
+
+
+placePartNow : String -> Int -> String -> Model -> ( Model, Cmd Msg )
+placePartNow file color name model =
     let
         ( nextStudio, studioCmd, events ) =
             case Placement.targetFor file model.studio of
@@ -3857,7 +4072,7 @@ syncKeyPause model =
 -}
 runCore : (Core.Model -> ( Core.Model, Cmd Core.Msg, List Core.Event )) -> Model -> ( Model, Cmd Msg )
 runCore edit model =
-    if model.viewerRoom /= Nothing then
+    if model.viewerRoom /= Nothing || competitionLocked model || competitionWatching model then
         ( model, Cmd.none )
 
     else
@@ -4087,6 +4302,30 @@ subscriptions model =
         , Ports.reverseParticipantUpdated ReverseParticipantUpdated
         , Ports.reverseParticipantLeft ReverseParticipantLeft
         , Ports.gamepadState GamepadUpdated
+        , Ports.competitionEvent CompetitionEvent
+        , case model.competition of
+            Just c ->
+                Sub.batch
+                    [ Time.every 1000 CompetitionTick
+                    , if c.presentation then
+                        Browser.Events.onKeyDown
+                            (Decode.field "key" Decode.string
+                                |> Decode.andThen
+                                    (\key ->
+                                        if key == "Escape" then
+                                            Decode.succeed ExitPresentation
+
+                                        else
+                                            Decode.fail "not Escape"
+                                    )
+                            )
+
+                      else
+                        Sub.none
+                    ]
+
+            Nothing ->
+                Sub.none
         , case model.reverseHostRoom of
             Just _ ->
                 Time.every 1000 ReverseHostTick
@@ -4105,6 +4344,30 @@ subscriptions model =
 -}
 view : Model -> Html Msg
 view model =
+    case model.competition of
+        Just c ->
+            if c.role == Competition.Participant then
+                viewNormalBuilder model
+
+            else
+                case c.inspected |> Maybe.andThen (\seat -> Dict.get seat c.seats) of
+                    Just seat ->
+                        viewInspector model
+                            { name = seatTitle seat
+                            , bricks = seat.bricks
+                            , online = seat.online
+                            , onBack = InspectSeat Nothing
+                            }
+
+                    Nothing ->
+                        viewCompetitionGrid model c
+
+        Nothing ->
+            viewWithoutCompetition model
+
+
+viewWithoutCompetition : Model -> Html Msg
+viewWithoutCompetition model =
     case model.viewerRoom of
         Just roomId ->
             viewChromelessViewer model roomId
@@ -4187,6 +4450,7 @@ viewNormalBuilder model =
 
                     Nothing ->
                         text ""
+                , competitionTimerPill model
                 , if technicMode model then
                     technicControls model
 
@@ -4210,6 +4474,9 @@ viewNormalBuilder model =
 
         -- 3D WebGL Canvas
         , Html.map StudioMsg (viewCanvas model)
+
+        -- A competition's notice over the (locked) board
+        , hideForCamera (competitionOverlay model)
 
         -- The context ring beside the selected part, over the canvas
         , hideForCamera (ringView model)
@@ -4291,6 +4558,9 @@ viewNormalBuilder model =
                     , onCopyParticipantUrl = CopyParticipantUrl
                     , onCopyHostUrl = CopyHostUrl
                     , onToggleQr = ToggleShareQr
+                    , toMsg = ShareModalMsg
+                    , onCreateCompetition = CreateCompetition
+                    , onCopyText = CopyText
                     }
                     sm
 
@@ -4301,6 +4571,7 @@ viewNormalBuilder model =
 
           else
             text ""
+        , competitionNamePrompt model
         ]
 
 
@@ -4559,26 +4830,64 @@ viewParticipantCard model p =
 
         isDimmed =
             isParticipantDimmed model.nowMillis p
+    in
+    viewBuildCard model
+        { attributes =
+            [ Attr.attribute "data-testid" "participant-card"
+            , Attr.attribute "data-participant-id" p.id
+            , Attr.attribute "data-status" p.status
+            , Attr.attribute "data-dimmed"
+                (if isDimmed then
+                    "true"
 
+                 else
+                    "false"
+                )
+            ]
+        , dimmed = isDimmed
+        , name = p.name
+        , bricks = p.brickCount
+        , thumbnail = p.thumbnail
+        , online = isConnected
+        , onInspect = InspectParticipant (Just p.id)
+        , remove =
+            Just
+                { label =
+                    case model.language of
+                        Fi ->
+                            "Poista osallistuja"
+
+                        En ->
+                            "Remove participant"
+                , testId = "remove-participant-btn"
+                , msg = RemoveParticipant p.id
+                }
+        , labelPx = Nothing
+        }
+
+
+{-| A participant's card on a grid: the thumbnail, the name with a status dot and
+the brick count, an inspect button, and an optional remove button. Shared by
+the Rinnakkaisleikki grid and the competition grid.
+-}
+viewBuildCard :
+    Model
+    ->
+        { attributes : List (Html.Attribute Msg)
+        , dimmed : Bool
+        , name : String
+        , bricks : Int
+        , thumbnail : String
+        , online : Bool
+        , onInspect : Msg
+        , remove : Maybe { label : String, testId : String, msg : Msg }
+        , labelPx : Maybe Int
+        }
+    -> Html Msg
+viewBuildCard model card =
+    let
         brickCountLabel =
-            case model.language of
-                Fi ->
-                    String.fromInt p.brickCount
-                        ++ (if p.brickCount == 1 then
-                                " palikka"
-
-                            else
-                                " palikkaa"
-                           )
-
-                En ->
-                    String.fromInt p.brickCount
-                        ++ (if p.brickCount == 1 then
-                                " brick"
-
-                            else
-                                " bricks"
-                           )
+            bricksText model.language card.bricks
 
         inspectLabel =
             case model.language of
@@ -4588,66 +4897,58 @@ viewParticipantCard model p =
                 En ->
                     "Inspect in 3D"
 
-        removeLabel =
-            case model.language of
-                Fi ->
-                    "Poista osallistuja"
-
-                En ->
-                    "Remove participant"
-
         statusLabel =
             case model.language of
                 Fi ->
-                    if isConnected then
+                    if card.online then
                         "Yhdistetty"
 
                     else
                         "Yhteys katkennut"
 
                 En ->
-                    if isConnected then
+                    if card.online then
                         "Connected"
 
                     else
                         "Disconnected"
+
+        nameSize =
+            case card.labelPx of
+                Just px ->
+                    String.fromInt (max 11 (px * 6 // 10)) ++ "px"
+
+                Nothing ->
+                    "12px"
     in
     div
-        [ Attr.attribute "data-testid" "participant-card"
-        , Attr.attribute "data-participant-id" p.id
-        , Attr.attribute "data-status" p.status
-        , Attr.attribute "data-dimmed"
-            (if isDimmed then
-                "true"
+        (card.attributes
+            ++ [ Attr.class
+                    ("relative flex flex-col overflow-hidden border transition duration-300 "
+                        ++ (if card.dimmed then
+                                "opacity-40"
 
-             else
-                "false"
-            )
-        , Attr.class
-            ("relative flex flex-col overflow-hidden border transition duration-300 "
-                ++ (if isDimmed then
-                        "opacity-40"
+                            else
+                                "opacity-100"
+                           )
+                    )
+               , Attr.style "background" "var(--color-bg-dark)"
+               , Attr.style "border-color" "rgba(255, 255, 255, 0.12)"
+               , Attr.style "opacity"
+                    (if card.dimmed then
+                        "0.4"
 
-                    else
-                        "opacity-100"
-                   )
-            )
-        , Attr.style "background" "var(--color-bg-dark)"
-        , Attr.style "border-color" "rgba(255, 255, 255, 0.12)"
-        , Attr.style "opacity"
-            (if isDimmed then
-                "0.4"
-
-             else
-                "1"
-            )
-        ]
+                     else
+                        "1"
+                    )
+               ]
+        )
         [ -- 2D Thumbnail or fallback
           div
             [ Attr.class "w-full aspect-[4/3] flex items-center justify-center relative overflow-hidden"
             , Attr.style "background" "rgba(0, 0, 0, 0.4)"
             ]
-            [ if String.isEmpty p.thumbnail then
+            [ if String.isEmpty card.thumbnail then
                 div
                     [ Attr.class "flex flex-col items-center justify-center gap-1.5"
                     , Attr.style "color" "rgba(255, 255, 255, 0.35)"
@@ -4667,8 +4968,8 @@ viewParticipantCard model p =
 
               else
                 Html.img
-                    [ Attr.src p.thumbnail
-                    , Attr.alt p.name
+                    [ Attr.src card.thumbnail
+                    , Attr.alt card.name
                     , Attr.class "w-full h-full object-contain"
                     ]
                     []
@@ -4683,7 +4984,7 @@ viewParticipantCard model p =
                 [ Attr.class "absolute bottom-2 left-2 z-10 flex items-center gap-1.5 max-w-[calc(100%-44px)] truncate" ]
                 [ span
                     [ Attr.class
-                        (if isConnected then
+                        (if card.online then
                             "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.7)]"
 
                          else
@@ -4701,10 +5002,11 @@ viewParticipantCard model p =
                     [ Attr.class "flex items-baseline gap-1.5 truncate" ]
                     [ span
                         [ Attr.class "font-bold text-xs truncate"
+                        , Attr.style "font-size" nameSize
                         , Attr.style "color" "var(--color-text-on-dark)"
                         , Attr.style "text-shadow" "0 1px 3px rgba(0, 0, 0, 0.8)"
                         ]
-                        [ text p.name ]
+                        [ text card.name ]
                     , span
                         [ Attr.class "text-[11px] truncate opacity-75"
                         , Attr.style "color" "var(--color-text-on-dark)"
@@ -4719,7 +5021,7 @@ viewParticipantCard model p =
                 , Attr.attribute "data-testid" "inspect-participant-btn"
                 , Attr.attribute "aria-label" inspectLabel
                 , Attr.title inspectLabel
-                , onClick (InspectParticipant (Just p.id))
+                , onClick card.onInspect
                 , Attr.class "absolute bottom-2 right-2 z-10 w-7 h-7 transition cursor-pointer flex items-center justify-center border"
                 , Attr.style "background" "rgba(5, 19, 29, 0.75)"
                 , Attr.style "border-color" "rgba(255, 255, 255, 0.25)"
@@ -4729,24 +5031,51 @@ viewParticipantCard model p =
                     |> FeatherIcons.withSize 14
                     |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ]
                 ]
-            , -- Top-right overlay: Remove participant button
-              button
-                [ Attr.type_ "button"
-                , Attr.attribute "data-testid" "remove-participant-btn"
-                , Attr.attribute "aria-label" removeLabel
-                , Attr.title removeLabel
-                , onClick (RemoveParticipant p.id)
-                , Attr.class "absolute top-2 right-2 z-10 w-7 h-7 transition cursor-pointer flex items-center justify-center border"
-                , Attr.style "background" "rgba(5, 19, 29, 0.75)"
-                , Attr.style "border-color" "rgba(255, 255, 255, 0.25)"
-                , Attr.style "color" "var(--color-text-on-dark)"
-                ]
-                [ FeatherIcons.x
-                    |> FeatherIcons.withSize 14
-                    |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ]
-                ]
+            , case card.remove of
+                Just removal ->
+                    -- Top-right overlay: Remove participant button
+                    button
+                        [ Attr.type_ "button"
+                        , Attr.attribute "data-testid" removal.testId
+                        , Attr.attribute "aria-label" removal.label
+                        , Attr.title removal.label
+                        , onClick removal.msg
+                        , Attr.class "absolute top-2 right-2 z-10 w-7 h-7 transition cursor-pointer flex items-center justify-center border"
+                        , Attr.style "background" "rgba(5, 19, 29, 0.75)"
+                        , Attr.style "border-color" "rgba(255, 255, 255, 0.25)"
+                        , Attr.style "color" "var(--color-text-on-dark)"
+                        ]
+                        [ FeatherIcons.x
+                            |> FeatherIcons.withSize 14
+                            |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ]
+                        ]
+
+                Nothing ->
+                    text ""
             ]
         ]
+
+
+bricksText : Language -> Int -> String
+bricksText lang n =
+    case lang of
+        Fi ->
+            String.fromInt n
+                ++ (if n == 1 then
+                        " palikka"
+
+                    else
+                        " palikkaa"
+                   )
+
+        En ->
+            String.fromInt n
+                ++ (if n == 1 then
+                        " brick"
+
+                    else
+                        " bricks"
+                   )
 
 
 viewInspectedParticipant : Model -> String -> Html Msg
@@ -4754,18 +5083,35 @@ viewInspectedParticipant model participantId =
     let
         maybeP =
             Dict.get participantId model.participants
-
-        participantName =
+    in
+    viewInspector model
+        { name =
             Maybe.map .name maybeP
                 |> Maybe.withDefault ("Rakentaja " ++ String.left 4 participantId)
-
-        brickCount =
+        , bricks =
             Maybe.map .brickCount maybeP
                 |> Maybe.withDefault 0
-
-        isConnected =
+        , online =
             Maybe.map (\p -> p.status == "connected") maybeP
                 |> Maybe.withDefault False
+        , onBack = InspectParticipant Nothing
+        }
+
+
+{-| A read-only 3D view of one participant's build (Rinnakkaisleikki or a
+competition), with a back button and the name, brick count and connection.
+-}
+viewInspector : Model -> { name : String, bricks : Int, online : Bool, onBack : Msg } -> Html Msg
+viewInspector model inspected =
+    let
+        participantName =
+            inspected.name
+
+        brickCount =
+            inspected.bricks
+
+        isConnected =
+            inspected.online
 
         backLabel =
             case model.language of
@@ -4838,7 +5184,7 @@ viewInspectedParticipant model participantId =
               button
                 [ Attr.type_ "button"
                 , Attr.attribute "data-testid" "close-inspector"
-                , onClick (InspectParticipant Nothing)
+                , onClick inspected.onBack
                 , Attr.class "inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold border shadow-md transition cursor-pointer"
                 , Attr.style "background" "color-mix(in srgb, var(--color-bg-page) 92%, transparent)"
                 , Attr.style "border-color" "var(--color-border-default)"
@@ -6885,7 +7231,7 @@ hasBlockingModal model =
 
 isReadOnlyBoard : Model -> Bool
 isReadOnlyBoard model =
-    model.viewerRoom /= Nothing || model.reverseHostRoom /= Nothing
+    model.viewerRoom /= Nothing || model.reverseHostRoom /= Nothing || competitionLocked model || competitionWatching model
 
 
 tickGamepad : Float -> Model -> ( Model, Cmd Msg )
@@ -7507,3 +7853,1321 @@ main =
         , subscriptions = subscriptions
         , view = view
         }
+
+
+
+-- ── Competition ("Kisa") ──────────────────────────────────────────────────────
+
+
+{-| The build the share dialog links to.
+-}
+shareBuild : Model -> ShareModal.Build
+shareBuild model =
+    { baseUrl = model.baseUrl
+    , free = model.free
+    , document = model.studio.document
+    , inventory = model.inventory
+    }
+
+
+mapCompetition : (Competition -> Competition) -> Model -> Model
+mapCompetition change model =
+    { model | competition = Maybe.map change model.competition }
+
+
+competitionCommand : String -> List ( String, Encode.Value ) -> Cmd Msg
+competitionCommand cmd fields =
+    Ports.competitionCommand (Encode.object (( "cmd", Encode.string cmd ) :: fields))
+
+
+{-| A competition participant may not build: before the start, after the end,
+before being seated, or when turned away. Decided by the server's clock.
+-}
+competitionLocked : Model -> Bool
+competitionLocked model =
+    case model.competition of
+        Just c ->
+            Competition.participantLocked model.nowMillis c
+
+        Nothing ->
+            False
+
+
+{-| A spectator or host: the board only ever shows someone's accepted build.
+-}
+competitionWatching : Model -> Bool
+competitionWatching model =
+    case model.competition of
+        Just c ->
+            c.role /= Competition.Participant
+
+        Nothing ->
+            False
+
+
+competitionSeated : Model -> Bool
+competitionSeated model =
+    case model.competition of
+        Just c ->
+            c.role == Competition.Participant && c.status == Competition.Seated
+
+        Nothing ->
+            False
+
+
+{-| Messages that come from the competition server or its clock; they may
+replace the board even while the participant is locked out.
+-}
+isCompetitionMsg : Msg -> Bool
+isCompetitionMsg msg =
+    case msg of
+        CompetitionEvent _ ->
+            True
+
+        CompetitionClock _ _ ->
+            True
+
+        CompetitionTick _ ->
+            True
+
+        InspectSeat _ ->
+            True
+
+        _ ->
+            False
+
+
+{-| What a participant sends: the whole board with its glue while free
+building, else the board with the competition's (unchanged) kit.
+-}
+competitionPayload : Model -> List Int
+competitionPayload model =
+    if model.free then
+        Link.freeHash model.studio.document
+
+    else
+        Link.partialSetHash model.studio.document model.inventory
+
+
+competitionModelCmd : Bool -> Model -> Cmd Msg
+competitionModelCmd final model =
+    competitionCommand "model"
+        [ ( "bytes", Encode.list Encode.int (competitionPayload model) )
+        , ( "final", Encode.bool final )
+        ]
+
+
+syncClock : Int -> Cmd Msg
+syncClock serverTime =
+    Task.perform (CompetitionClock serverTime) Time.now
+
+
+{-| Handle a competition event (`BuildGame.eventDecoder`).
+-}
+competitionEvent : BuildGame.Event -> Model -> ( Model, Cmd Msg )
+competitionEvent event model =
+    case event of
+        BuildGame.Created created ->
+            ( { model | shareModal = Maybe.map (ShareModal.update (ShareModal.GameCreated created)) model.shareModal }
+            , Cmd.none
+            )
+
+        BuildGame.CreateFailed code ->
+            ( { model | shareModal = Maybe.map (ShareModal.update (ShareModal.GameCreateFailed code)) model.shareModal }
+            , Cmd.none
+            )
+
+        _ ->
+            case model.competition of
+                Just c ->
+                    competitionRoomEvent event c model
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+
+competitionRoomEvent : BuildGame.Event -> Competition -> Model -> ( Model, Cmd Msg )
+competitionRoomEvent event c model =
+    let
+        set next =
+            { model | competition = Just next }
+
+        participant =
+            c.role == Competition.Participant
+    in
+    case event of
+        BuildGame.WelcomeEvent welcome ->
+            let
+                next =
+                    { c
+                        | kind = Just welcome.kind
+                        , schedule = Just welcome.schedule
+                        , status =
+                            if participant then
+                                c.status
+
+                            else
+                                Competition.Watching
+                    }
+
+                ( withBoard, boardCmd ) =
+                    if participant && c.seat == Nothing then
+                        applyCompetitionBytes welcome.starterBytes (set next)
+
+                    else
+                        ( set next, Cmd.none )
+            in
+            ( withBoard, Cmd.batch [ boardCmd, syncClock welcome.now ] )
+
+        BuildGame.JoinedEvent joined ->
+            let
+                reconnected =
+                    c.seat == Just joined.seat
+
+                next =
+                    { c
+                        | status = Competition.Seated
+                        , seat = Just joined.seat
+                        , name = joined.name
+                        , nameDraft = joined.name
+                        , schedule = Just joined.schedule
+                    }
+
+                ( withBoard, boardCmd ) =
+                    case ( reconnected, joined.bytes ) of
+                        ( False, Just bytes ) ->
+                            applyCompetitionBytes bytes (set next)
+
+                        _ ->
+                            -- A first seat keeps the starter from `welcome`; a
+                            -- reconnect keeps the local board (newer than the
+                            -- server's) and sends it again.
+                            ( set next
+                            , if reconnected && not (competitionLocked (set next)) then
+                                competitionModelCmd False (set next)
+
+                              else
+                                Cmd.none
+                            )
+            in
+            ( withBoard, Cmd.batch [ boardCmd, syncClock joined.now ] )
+
+        BuildGame.Resync resync ->
+            let
+                ( withBoard, boardCmd ) =
+                    applyCompetitionBytes resync.bytes model
+
+                ( toasted, toastCmd ) =
+                    showToast
+                        (case model.language of
+                            Fi ->
+                                "Rakennelma palautettiin viimeisimpään hyväksyttyyn versioon"
+
+                            En ->
+                                "Your build was restored to the last accepted version"
+                        )
+                        withBoard
+            in
+            ( toasted, Cmd.batch [ boardCmd, toastCmd ] )
+
+        BuildGame.SettingsChanged changed ->
+            ( set { c | schedule = Just changed.schedule }, syncClock changed.now )
+
+        BuildGame.Seat seatUpdate ->
+            let
+                next =
+                    { c | seats = Competition.mergeSeat seatUpdate c.seats }
+            in
+            case ( c.inspected == Just seatUpdate.seat, seatUpdate.bytes ) of
+                ( True, Just bytes ) ->
+                    showReadOnlyBuild bytes (set next)
+
+                _ ->
+                    ( set next, Cmd.none )
+
+        BuildGame.SeatRemoved seat ->
+            ( set
+                { c
+                    | seats = Competition.removeSeat seat c.seats
+                    , inspected =
+                        if c.inspected == Just seat then
+                            Nothing
+
+                        else
+                            c.inspected
+                    , confirmKick =
+                        if c.confirmKick == Just seat then
+                            Nothing
+
+                        else
+                            c.confirmKick
+                }
+            , Cmd.none
+            )
+
+        BuildGame.CountsEvent counts ->
+            ( set { c | counts = Just counts }, Cmd.none )
+
+        BuildGame.HostOk ->
+            ( set { c | role = Competition.Host }, Cmd.none )
+
+        BuildGame.ErrorEvent err ->
+            case err.code of
+                "name_required" ->
+                    ( set { c | status = Competition.NeedName }, Cmd.none )
+
+                "full" ->
+                    ( set { c | status = Competition.Full }, Cmd.none )
+
+                "full_spectators" ->
+                    ( set { c | status = Competition.Full }, Cmd.none )
+
+                "ended" ->
+                    if c.status == Competition.Seated then
+                        ( model, Cmd.none )
+
+                    else
+                        ( set { c | status = Competition.Ended }, Cmd.none )
+
+                "kicked" ->
+                    ( set { c | status = Competition.Kicked }, Cmd.none )
+
+                "not_found" ->
+                    ( set { c | status = Competition.NotFound }, Cmd.none )
+
+                "forbidden" ->
+                    showToast
+                        (case model.language of
+                            Fi ->
+                                "Järjestäjän avain ei kelpaa"
+
+                            En ->
+                                "The host key is not valid"
+                        )
+                        model
+
+                _ ->
+                    ( model, Cmd.none )
+
+        BuildGame.Status state ->
+            ( set
+                { c
+                    | conn = state
+                    , status =
+                        case state of
+                            "replaced" ->
+                                Competition.Replaced
+
+                            "not_found" ->
+                                Competition.NotFound
+
+                            "kicked" ->
+                                Competition.Kicked
+
+                            _ ->
+                                c.status
+                }
+            , Cmd.none
+            )
+
+        _ ->
+            ( model, Cmd.none )
+
+
+{-| Put a server payload on a participant's board: the document, free building
+or the counted kit (the server's, whatever the URL said), and glue editable only
+while free building.
+-}
+applyPayload : HashPayload.Payload -> Model -> ( Model, Cmd Msg )
+applyPayload payload model =
+    let
+        isFree =
+            payload.mode == HashPayload.FreeBuilding
+
+        inventory =
+            if isFree then
+                []
+
+            else
+                Maybe.withDefault [] payload.kit
+
+        ( resetStudio, studioCmd, _ ) =
+            Core.resetDocument payload.document model.studio
+
+        studio =
+            resetStudio
+                |> Core.setGlueEditable isFree
+                |> Core.setPasteEnabled (isFree || not (List.isEmpty inventory))
+                |> Core.clearSelection
+    in
+    ( withTechnicSettings { model | studio = studio, free = isFree, inventory = inventory, ringPart = Nothing }
+    , Cmd.map StudioMsg studioCmd
+    )
+
+
+applyCompetitionBytes : List Int -> Model -> ( Model, Cmd Msg )
+applyCompetitionBytes bytes model =
+    case HashPayload.decodeBytes bytes of
+        Just payload ->
+            applyPayload payload model
+
+        Nothing ->
+            ( model, Cmd.none )
+
+
+{-| Show someone's build read-only (every part glued).
+-}
+showReadOnlyBuild : List Int -> Model -> ( Model, Cmd Msg )
+showReadOnlyBuild bytes model =
+    let
+        doc =
+            HashPayload.decodeBytes bytes
+                |> Maybe.map .document
+                |> Maybe.withDefault Document.empty
+
+        glued =
+            List.foldl (\p acc -> Document.setGlued True p.id acc) doc (Document.placements doc)
+
+        ( resetStudio, studioCmd, _ ) =
+            Core.resetDocument glued model.studio
+    in
+    ( { model | studio = resetStudio |> Core.setGlueEditable False |> Core.clearSelection, ringPart = Nothing }
+    , Cmd.map StudioMsg studioCmd
+    )
+
+
+{-| The competition clock ticks: remember the time, and when building time
+runs out for a seated participant, drop the selection and send the final build.
+-}
+competitionTick : Int -> Model -> ( Model, Cmd Msg )
+competitionTick local model =
+    case model.competition of
+        Just c ->
+            let
+                ticked =
+                    { model | nowMillis = local }
+
+                phase =
+                    Competition.phase local c
+
+                building =
+                    case phase of
+                        Just (BuildGame.Building _) ->
+                            True
+
+                        _ ->
+                            False
+
+                seen =
+                    { c | sawBuilding = c.sawBuilding || (building && c.status == Competition.Seated) }
+            in
+            if
+                c.role
+                    == Competition.Participant
+                    && c.status
+                    == Competition.Seated
+                    && seen.sawBuilding
+                    && not c.finalSent
+                    && phase
+                    == Just BuildGame.Finished
+            then
+                ( { ticked
+                    | competition = Just { seen | finalSent = True }
+                    , studio = Core.clearSelection ticked.studio
+                    , ringPart = Nothing
+                  }
+                , competitionModelCmd True ticked
+                )
+
+            else
+                ( { ticked | competition = Just seen }, Cmd.none )
+
+        Nothing ->
+            ( model, Cmd.none )
+
+
+seatTitle : Competition.SeatView -> String
+seatTitle seat =
+    seat.name ++ " #" ++ String.fromInt seat.seat
+
+
+competitionPhaseText : Language -> BuildGame.Phase -> String
+competitionPhaseText lang phase =
+    case ( lang, phase ) of
+        ( Fi, BuildGame.Waiting ms ) ->
+            "Alkaa " ++ BuildGame.formatCountdown ms ++ " kuluttua"
+
+        ( En, BuildGame.Waiting ms ) ->
+            "Starts in " ++ BuildGame.formatCountdown ms
+
+        ( Fi, BuildGame.Building ms ) ->
+            "Aikaa jäljellä " ++ BuildGame.formatCountdown ms
+
+        ( En, BuildGame.Building ms ) ->
+            "Time left " ++ BuildGame.formatCountdown ms
+
+        ( Fi, BuildGame.Finished ) ->
+            "Aika loppui"
+
+        ( En, BuildGame.Finished ) ->
+            "Time's up"
+
+
+competitionPhaseColour : BuildGame.Phase -> String
+competitionPhaseColour phase =
+    case phase of
+        BuildGame.Waiting _ ->
+            "#2563eb"
+
+        BuildGame.Building ms ->
+            if ms <= 60000 then
+                "#dc2626"
+
+            else
+                "#16a34a"
+
+        BuildGame.Finished ->
+            "#6b7280"
+
+
+{-| A participant's countdown pill in the toolbar row.
+-}
+competitionTimerPill : Model -> Html Msg
+competitionTimerPill model =
+    case model.competition |> Maybe.andThen (\c -> Competition.phase model.nowMillis c |> Maybe.map (Tuple.pair c)) of
+        Just ( c, phase ) ->
+            if c.role == Competition.Participant then
+                div
+                    [ Attr.attribute "data-testid" "game-timer"
+                    , Attr.style "display" "inline-flex"
+                    , Attr.style "align-items" "center"
+                    , Attr.style "gap" "6px"
+                    , Attr.style "padding" "4px 10px"
+                    , Attr.style "border-radius" "9999px"
+                    , Attr.style "background" (competitionPhaseColour phase)
+                    , Attr.style "color" "#ffffff"
+                    , Attr.style "font-size" "13px"
+                    , Attr.style "font-weight" "700"
+                    , Attr.style "font-variant-numeric" "tabular-nums"
+                    , Attr.style "pointer-events" "auto"
+                    ]
+                    [ FeatherIcons.clock |> FeatherIcons.withSize 14 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ]
+                    , text (competitionPhaseText model.language phase)
+                    ]
+
+            else
+                text ""
+
+        Nothing ->
+            text ""
+
+
+{-| A participant's notice over the board while building is closed. Clicks pass
+through to the 3D view, so the camera still moves.
+-}
+competitionOverlay : Model -> Html Msg
+competitionOverlay model =
+    case model.competition of
+        Just c ->
+            if c.role /= Competition.Participant then
+                text ""
+
+            else
+                let
+                    card ( fiTitle, fiBody ) ( enTitle, enBody ) =
+                        case model.language of
+                            Fi ->
+                                overlayCard fiTitle fiBody
+
+                            En ->
+                                overlayCard enTitle enBody
+                in
+                case c.status of
+                    Competition.Connecting ->
+                        card ( "Yhdistetään kisaan…", "Hetki vain." ) ( "Joining the competition…", "Just a moment." )
+
+                    Competition.NeedName ->
+                        text ""
+
+                    Competition.Full ->
+                        card ( "Kisa on täynnä", "Kaikki paikat on jo varattu." ) ( "The competition is full", "Every seat is already taken." )
+
+                    Competition.Ended ->
+                        card ( "Kisa on päättynyt", "Uusia osallistujia ei enää oteta." ) ( "The competition has ended", "No new participants can join." )
+
+                    Competition.Kicked ->
+                        card ( "Sinut poistettiin kisasta", "Järjestäjä poisti paikkasi." ) ( "You were removed", "The host removed your seat." )
+
+                    Competition.NotFound ->
+                        card ( "Kisaa ei löydy", "Tarkista linkki." ) ( "Competition not found", "Check the link." )
+
+                    Competition.Replaced ->
+                        card ( "Kisa on auki toisessa ikkunassa", "Jatka rakentamista siellä." ) ( "Open in another window", "Keep building there." )
+
+                    Competition.Watching ->
+                        text ""
+
+                    Competition.Seated ->
+                        case Competition.phase model.nowMillis c of
+                            Just (BuildGame.Waiting ms) ->
+                                let
+                                    minutes =
+                                        Maybe.map (.buildMinutes >> String.fromInt) c.schedule |> Maybe.withDefault "?"
+                                in
+                                card
+                                    ( BuildGame.formatCountdown ms, "Rakentaminen alkaa pian. Saat rakentaa " ++ minutes ++ " minuuttia." )
+                                    ( BuildGame.formatCountdown ms, "Building starts soon. You will have " ++ minutes ++ " minutes." )
+
+                            Just BuildGame.Finished ->
+                                card ( "Aika loppui!", "Rakennelmasi on tallennettu." ) ( "Time's up!", "Your build has been saved." )
+
+                            _ ->
+                                text ""
+
+        Nothing ->
+            text ""
+
+
+overlayCard : String -> String -> Html Msg
+overlayCard title body =
+    div
+        [ Attr.attribute "data-testid" "game-overlay"
+        , Attr.style "position" "absolute"
+        , Attr.style "inset" "0"
+        , Attr.style "display" "flex"
+        , Attr.style "align-items" "center"
+        , Attr.style "justify-content" "center"
+        , Attr.style "z-index" "15"
+        , Attr.style "pointer-events" "none"
+        , Attr.style "background" "color-mix(in srgb, #000 35%, transparent)"
+        ]
+        [ div
+            [ Attr.style "display" "flex"
+            , Attr.style "flex-direction" "column"
+            , Attr.style "align-items" "center"
+            , Attr.style "gap" "6px"
+            , Attr.style "padding" "20px 28px"
+            , Attr.style "max-width" "min(90vw, 26rem)"
+            , Attr.style "border-radius" "12px"
+            , Attr.style "background" "color-mix(in srgb, var(--color-brand) 92%, transparent)"
+            , Attr.style "color" "var(--color-text-on-dark)"
+            , Attr.style "text-align" "center"
+            , Attr.style "box-shadow" "0 20px 25px -5px rgba(0, 0, 0, 0.4)"
+            ]
+            [ div
+                [ Attr.attribute "data-testid" "game-overlay-title"
+                , Attr.style "font-size" "28px"
+                , Attr.style "font-weight" "700"
+                , Attr.style "font-variant-numeric" "tabular-nums"
+                ]
+                [ text title ]
+            , div [ Attr.style "font-size" "14px", Attr.style "opacity" "0.85" ] [ text body ]
+            ]
+        ]
+
+
+{-| The name prompt a participant sees when the server needs a name.
+-}
+competitionNamePrompt : Model -> Html Msg
+competitionNamePrompt model =
+    case model.competition of
+        Just c ->
+            if c.role == Competition.Participant && c.status == Competition.NeedName then
+                let
+                    valid =
+                        BuildGame.sanitizeName c.nameDraft /= Nothing
+
+                    t fi en =
+                        case model.language of
+                            Fi ->
+                                fi
+
+                            En ->
+                                en
+                in
+                div
+                    [ Attr.attribute "data-testid" "name-prompt"
+                    , Attr.style "position" "fixed"
+                    , Attr.style "inset" "0"
+                    , Attr.style "z-index" "60"
+                    , Attr.style "display" "flex"
+                    , Attr.style "align-items" "center"
+                    , Attr.style "justify-content" "center"
+                    , Attr.style "background" "rgba(0, 0, 0, 0.55)"
+                    , Attr.style "padding" "16px"
+                    ]
+                    [ Html.form
+                        [ Html.Events.onSubmit SubmitName
+                        , Attr.attribute "role" "dialog"
+                        , Attr.attribute "aria-modal" "true"
+                        , Attr.attribute "aria-labelledby" "name-prompt-title"
+                        , Attr.style "display" "flex"
+                        , Attr.style "flex-direction" "column"
+                        , Attr.style "gap" "12px"
+                        , Attr.style "width" "min(100%, 22rem)"
+                        , Attr.style "padding" "20px"
+                        , Attr.style "border-radius" "12px"
+                        , Attr.style "background" "var(--color-bg-page)"
+                        , Attr.style "color" "var(--color-text-primary)"
+                        , Attr.style "box-shadow" "0 20px 25px -5px rgba(0, 0, 0, 0.4)"
+                        ]
+                        [ h2 [ Attr.id "name-prompt-title", Attr.style "font-size" "18px", Attr.style "font-weight" "700", Attr.style "margin" "0" ]
+                            [ text (t "Mikä on nimesi?" "What is your name?") ]
+                        , p [ Attr.style "font-size" "13px", Attr.style "margin" "0", Attr.style "color" "var(--color-text-muted)" ]
+                            [ text (t "Nimesi näkyy kisan ruudukossa." "Your name shows on the competition grid.") ]
+                        , input
+                            [ Attr.type_ "text"
+                            , Attr.attribute "data-testid" "name-input"
+                            , Attr.value c.nameDraft
+                            , Attr.maxlength (BuildGame.maxNameLength * 2)
+                            , Attr.autofocus True
+                            , Attr.attribute "autocomplete" "nickname"
+                            , onInput NameDraftChanged
+                            , Attr.style "height" "40px"
+                            , Attr.style "padding" "0 10px"
+                            , Attr.style "border-radius" "6px"
+                            , Attr.style "border" "1px solid var(--color-border-default)"
+                            , Attr.style "font-size" "16px"
+                            ]
+                            []
+                        , button
+                            [ Attr.type_ "submit"
+                            , Attr.attribute "data-testid" "name-submit"
+                            , Attr.disabled (not valid)
+                            , Attr.style "height" "40px"
+                            , Attr.style "border" "none"
+                            , Attr.style "border-radius" "6px"
+                            , Attr.style "font-weight" "700"
+                            , Attr.style "background" "var(--color-brand)"
+                            , Attr.style "color" "var(--color-text-on-dark)"
+                            , Attr.style "opacity"
+                                (if valid then
+                                    "1"
+
+                                 else
+                                    "0.6"
+                                )
+                            ]
+                            [ text (t "Liity kisaan" "Join the competition") ]
+                        ]
+                    ]
+
+            else
+                text ""
+
+        Nothing ->
+            text ""
+
+
+{-| The spectator / host grid of a competition: every seated participant's
+thumbnail, name, seat and server-counted bricks. The host also starts, ends and
+removes. Presentation mode fills the screen for a projector.
+-}
+viewCompetitionGrid : Model -> Competition -> Html Msg
+viewCompetitionGrid model c =
+    if c.presentation then
+        viewPresentation model c
+
+    else
+        let
+            t fi en =
+                case model.language of
+                    Fi ->
+                        fi
+
+                    En ->
+                        en
+
+            seats =
+                Competition.sortedSeats c
+
+            isHost =
+                c.role == Competition.Host
+        in
+        div
+            [ Attr.attribute "data-testid" "competition-grid"
+            , Attr.style "position" "fixed"
+            , Attr.style "inset" "0"
+            , Attr.style "overflow-y" "auto"
+            , Attr.style "background" "var(--color-bg-dark)"
+            , Attr.style "color" "var(--color-text-on-dark)"
+            , Attr.style "font-family" "var(--font-sans)"
+            , Attr.style "display" "flex"
+            , Attr.style "flex-direction" "column"
+            ]
+            [ header
+                [ Attr.style "position" "sticky"
+                , Attr.style "top" "0"
+                , Attr.style "z-index" "20"
+                , Attr.style "display" "flex"
+                , Attr.style "flex-wrap" "wrap"
+                , Attr.style "align-items" "center"
+                , Attr.style "gap" "8px 12px"
+                , Attr.style "padding" "10px 16px"
+                , Attr.style "border-bottom" "1px solid rgba(255, 255, 255, 0.1)"
+                , Attr.style "background" "color-mix(in srgb, var(--color-bg-dark) 95%, transparent)"
+                ]
+                [ span
+                    [ Attr.attribute "data-testid" "competition-badge"
+                    , Attr.style "padding" "4px 12px"
+                    , Attr.style "border" "1px solid rgba(255, 255, 255, 0.15)"
+                    , Attr.style "background" "rgba(255, 255, 255, 0.08)"
+                    , Attr.style "font-size" "12px"
+                    , Attr.style "font-weight" "700"
+                    , Attr.style "letter-spacing" "0.05em"
+                    ]
+                    [ text (t "KISA · " "COMPETITION · " ++ c.room) ]
+                , span
+                    [ Attr.attribute "data-testid" "competition-counts"
+                    , Attr.style "font-size" "14px"
+                    , Attr.style "color" "rgba(255, 255, 255, 0.7)"
+                    ]
+                    [ text (competitionCountsText model.language c) ]
+                , competitionPhasePill model c "14px"
+                , div [ Attr.style "flex" "1" ] []
+                , if isHost then
+                    competitionHostActions model c
+
+                  else
+                    text ""
+                , gridButton "copy-competition-link" "link" (t "Kopioi osallistujan linkki" "Copy participant link") (CopyText (Competition.participantUrl model.baseUrl c))
+                , gridButton "presentation-toggle" "maximize" (t "Esitystila" "Presentation") TogglePresentation
+                ]
+            , case c.status of
+                Competition.NotFound ->
+                    gridNotice (t "Kisaa ei löydy" "Competition not found") (t "Tarkista linkki." "Check the link.")
+
+                Competition.Full ->
+                    gridNotice (t "Katsojia on liikaa" "Too many spectators") (t "Yritä myöhemmin uudelleen." "Try again later.")
+
+                _ ->
+                    if List.isEmpty seats then
+                        gridNotice (t "Odotetaan osallistujia…" "Waiting for participants…")
+                            (t "Osallistujat liittyvät linkillä " "Participants join with " ++ Competition.participantUrl model.baseUrl c)
+
+                    else
+                        div
+                            [ Attr.style "display" "grid"
+                            , Attr.style "grid-template-columns" "repeat(auto-fill, minmax(200px, 1fr))"
+                            , Attr.style "gap" "6px"
+                            , Attr.style "padding" "6px"
+                            ]
+                            (List.map (competitionCard model c Nothing) seats)
+            , competitionKickConfirm model c
+            , case model.toast of
+                Just toast ->
+                    viewToast toast.message
+
+                Nothing ->
+                    text ""
+            ]
+
+
+competitionCountsText : Language -> Competition -> String
+competitionCountsText lang c =
+    let
+        taken =
+            Maybe.map .seatsTaken c.counts |> Maybe.withDefault (Dict.size c.seats)
+
+        max =
+            case ( c.counts, c.schedule ) of
+                ( Just counts, _ ) ->
+                    counts.maxParticipants
+
+                ( Nothing, Just schedule ) ->
+                    schedule.maxParticipants
+
+                _ ->
+                    0
+
+        online =
+            Maybe.map .online c.counts
+                |> Maybe.withDefault (List.length (List.filter .online (Dict.values c.seats)))
+    in
+    case lang of
+        Fi ->
+            String.fromInt online ++ " paikalla · " ++ String.fromInt taken ++ " / " ++ String.fromInt max ++ " paikkaa"
+
+        En ->
+            String.fromInt online ++ " online · " ++ String.fromInt taken ++ " / " ++ String.fromInt max ++ " seats"
+
+
+competitionPhasePill : Model -> Competition -> String -> Html Msg
+competitionPhasePill model c fontSize =
+    case Competition.phase model.nowMillis c of
+        Just phase ->
+            span
+                [ Attr.attribute "data-testid" "competition-phase"
+                , Attr.style "padding" "4px 12px"
+                , Attr.style "border-radius" "6px"
+                , Attr.style "background" (competitionPhaseColour phase)
+                , Attr.style "color" "#ffffff"
+                , Attr.style "font-weight" "700"
+                , Attr.style "font-size" fontSize
+                , Attr.style "font-variant-numeric" "tabular-nums"
+                ]
+                [ text (competitionPhaseText model.language phase) ]
+
+        Nothing ->
+            text ""
+
+
+competitionHostActions : Model -> Competition -> Html Msg
+competitionHostActions model c =
+    let
+        t fi en =
+            case model.language of
+                Fi ->
+                    fi
+
+                En ->
+                    en
+    in
+    case Competition.phase model.nowMillis c of
+        Just (BuildGame.Waiting _) ->
+            gridButton "start-now" "play" (t "Aloita nyt" "Start now") StartNow
+
+        Just (BuildGame.Building _) ->
+            gridButton "end-now" "square" (t "Lopeta nyt" "End now") EndNow
+
+        _ ->
+            text ""
+
+
+gridButton : String -> String -> String -> Msg -> Html Msg
+gridButton testId icon label msg =
+    button
+        [ Attr.type_ "button"
+        , Attr.attribute "data-testid" testId
+        , onClick msg
+        , Attr.style "display" "inline-flex"
+        , Attr.style "align-items" "center"
+        , Attr.style "gap" "6px"
+        , Attr.style "min-height" "36px"
+        , Attr.style "padding" "6px 12px"
+        , Attr.style "border-radius" "6px"
+        , Attr.style "border" "1px solid rgba(255, 255, 255, 0.25)"
+        , Attr.style "background" "rgba(255, 255, 255, 0.08)"
+        , Attr.style "color" "var(--color-text-on-dark)"
+        , Attr.style "font-size" "13px"
+        , Attr.style "font-weight" "600"
+        , Attr.style "cursor" "pointer"
+        ]
+        [ Icon.feather icon, text label ]
+
+
+gridNotice : String -> String -> Html Msg
+gridNotice title body =
+    div
+        [ Attr.attribute "data-testid" "grid-waiting-state"
+        , Attr.style "margin" "auto"
+        , Attr.style "max-width" "28rem"
+        , Attr.style "padding" "32px"
+        , Attr.style "text-align" "center"
+        , Attr.style "background" "rgba(255, 255, 255, 0.04)"
+        , Attr.style "border" "1px solid rgba(255, 255, 255, 0.1)"
+        , Attr.style "overflow-wrap" "anywhere"
+        ]
+        [ h2 [ Attr.style "font-size" "20px", Attr.style "font-weight" "700" ] [ text title ]
+        , p [ Attr.style "font-size" "14px", Attr.style "color" "rgba(255, 255, 255, 0.65)" ] [ text body ]
+        ]
+
+
+competitionCard : Model -> Competition -> Maybe Int -> Competition.SeatView -> Html Msg
+competitionCard model c width seat =
+    div
+        (case width of
+            Just w ->
+                [ Attr.style "width" (String.fromInt w ++ "px") ]
+
+            Nothing ->
+                []
+        )
+        [ viewBuildCard model
+            { attributes =
+                [ Attr.attribute "data-testid" "competition-card"
+                , Attr.attribute "data-seat" (String.fromInt seat.seat)
+                , Attr.attribute "data-online"
+                    (if seat.online then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                ]
+            , dimmed = not seat.online
+            , name = seatTitle seat
+            , bricks = seat.bricks
+            , thumbnail = seat.thumbnail
+            , online = seat.online
+            , onInspect = InspectSeat (Just seat.seat)
+            , remove =
+                if c.role == Competition.Host && not c.presentation then
+                    Just
+                        { label =
+                            case model.language of
+                                Fi ->
+                                    "Poista osallistuja"
+
+                                En ->
+                                    "Remove participant"
+                        , testId = "kick-seat-btn"
+                        , msg = KickSeat seat.seat
+                        }
+
+                else
+                    Nothing
+            , labelPx = Maybe.map (\w -> clamp 12 32 (w // 12)) width
+            }
+        ]
+
+
+competitionKickConfirm : Model -> Competition -> Html Msg
+competitionKickConfirm model c =
+    case c.confirmKick |> Maybe.andThen (\seat -> Dict.get seat c.seats) of
+        Just seat ->
+            let
+                t fi en =
+                    case model.language of
+                        Fi ->
+                            fi
+
+                        En ->
+                            en
+            in
+            div
+                [ Attr.attribute "data-testid" "kick-confirm"
+                , Attr.style "position" "fixed"
+                , Attr.style "inset" "0"
+                , Attr.style "z-index" "60"
+                , Attr.style "display" "flex"
+                , Attr.style "align-items" "center"
+                , Attr.style "justify-content" "center"
+                , Attr.style "background" "rgba(0, 0, 0, 0.55)"
+                ]
+                [ div
+                    [ Attr.attribute "role" "dialog"
+                    , Attr.attribute "aria-modal" "true"
+                    , Attr.style "display" "flex"
+                    , Attr.style "flex-direction" "column"
+                    , Attr.style "gap" "12px"
+                    , Attr.style "padding" "20px"
+                    , Attr.style "border-radius" "12px"
+                    , Attr.style "width" "min(90vw, 22rem)"
+                    , Attr.style "background" "var(--color-bg-page)"
+                    , Attr.style "color" "var(--color-text-primary)"
+                    ]
+                    [ p [ Attr.style "margin" "0", Attr.style "font-weight" "600" ]
+                        [ text (t "Poistetaanko " "Remove " ++ seatTitle seat ++ t " kisasta? Paikka vapautuu, eikä sama laite voi palata." " from the competition? The seat is freed and the same device cannot come back.") ]
+                    , div [ Attr.style "display" "flex", Attr.style "gap" "8px", Attr.style "justify-content" "flex-end" ]
+                        [ button [ Attr.type_ "button", Attr.attribute "data-testid" "kick-cancel", onClick (ConfirmKick Nothing), Attr.style "min-height" "36px", Attr.style "padding" "6px 12px" ]
+                            [ text (t "Peruuta" "Cancel") ]
+                        , button
+                            [ Attr.type_ "button"
+                            , Attr.attribute "data-testid" "kick-confirm-btn"
+                            , onClick (ConfirmKick (Just seat.seat))
+                            , Attr.style "min-height" "36px"
+                            , Attr.style "padding" "6px 12px"
+                            , Attr.style "background" "#dc2626"
+                            , Attr.style "color" "#ffffff"
+                            , Attr.style "border" "none"
+                            , Attr.style "border-radius" "6px"
+                            , Attr.style "font-weight" "700"
+                            ]
+                            [ text (t "Poista" "Remove") ]
+                        ]
+                    ]
+                ]
+
+        Nothing ->
+            text ""
+
+
+{-| Presentation mode: dark, full screen, a big timer, every card fitted to the
+screen without scrolling (`BuildGame.fitGrid`). While waiting it shows a big QR
+code of the participant link and the seat count; while building, a small one in
+the corner.
+-}
+viewPresentation : Model -> Competition -> Html Msg
+viewPresentation model c =
+    let
+        width =
+            max 320 model.windowWidth
+
+        height =
+            max 240 model.windowHeight
+
+        timerPx =
+            max 40 (height // 10)
+
+        headerPx =
+            timerPx + 32
+
+        pad =
+            12
+
+        seats =
+            Competition.sortedSeats c
+
+        phase =
+            Competition.phase model.nowMillis c
+
+        url =
+            Competition.participantUrl model.baseUrl c
+
+        shortUrl =
+            url |> String.replace "https://" "" |> String.replace "http://" ""
+
+        fit =
+            BuildGame.fitGrid
+                { count = List.length seats
+                , width = width - 2 * pad
+                , height = height - headerPx - 2 * pad
+                , aspect = 4 / 3
+                , labelPx = 0
+                , gap = 8
+                }
+
+        waiting =
+            case phase of
+                Just (BuildGame.Waiting _) ->
+                    True
+
+                Nothing ->
+                    True
+
+                _ ->
+                    False
+
+        building =
+            case phase of
+                Just (BuildGame.Building _) ->
+                    True
+
+                _ ->
+                    False
+    in
+    div
+        [ Attr.attribute "data-testid" "competition-presentation"
+        , Attr.style "position" "fixed"
+        , Attr.style "inset" "0"
+        , Attr.style "overflow" "hidden"
+        , Attr.style "background" "#05131d"
+        , Attr.style "color" "#ffffff"
+        , Attr.style "font-family" "var(--font-sans)"
+        , Attr.style "display" "flex"
+        , Attr.style "flex-direction" "column"
+        ]
+        [ header
+            [ Attr.style "height" (String.fromInt headerPx ++ "px")
+            , Attr.style "display" "flex"
+            , Attr.style "align-items" "center"
+            , Attr.style "gap" "24px"
+            , Attr.style "padding" "0 16px"
+            , Attr.style "flex-shrink" "0"
+            ]
+            [ div
+                [ Attr.attribute "data-testid" "presentation-timer"
+                , Attr.style "font-size" (String.fromInt timerPx ++ "px")
+                , Attr.style "font-weight" "800"
+                , Attr.style "font-variant-numeric" "tabular-nums"
+                , Attr.style "line-height" "1"
+                , Attr.style "color"
+                    (case phase of
+                        Just (BuildGame.Building ms) ->
+                            if ms <= 60000 then
+                                "#f87171"
+
+                            else
+                                "#ffffff"
+
+                        _ ->
+                            "#ffffff"
+                    )
+                ]
+                [ text
+                    (case phase of
+                        Just (BuildGame.Waiting ms) ->
+                            BuildGame.formatCountdown ms
+
+                        Just (BuildGame.Building ms) ->
+                            BuildGame.formatCountdown ms
+
+                        Just BuildGame.Finished ->
+                            competitionPhaseText model.language BuildGame.Finished
+
+                        Nothing ->
+                            "–:––"
+                    )
+                ]
+            , div [ Attr.style "display" "flex", Attr.style "flex-direction" "column", Attr.style "gap" "4px" ]
+                [ div [ Attr.style "font-size" (String.fromInt (max 14 (timerPx // 3)) ++ "px"), Attr.style "font-weight" "700" ]
+                    [ text
+                        (case phase of
+                            Just p_ ->
+                                competitionPhaseText model.language p_
+
+                            Nothing ->
+                                ""
+                        )
+                    ]
+                , div [ Attr.attribute "data-testid" "presentation-counts", Attr.style "font-size" (String.fromInt (max 12 (timerPx // 4)) ++ "px"), Attr.style "opacity" "0.75" ]
+                    [ text (competitionCountsText model.language c) ]
+                ]
+            , div [ Attr.style "flex" "1" ] []
+            , if building then
+                presentationQrBadge (timerPx + 8) url
+
+              else
+                text ""
+            , button
+                [ Attr.type_ "button"
+                , Attr.attribute "data-testid" "presentation-toggle"
+                , Attr.attribute "aria-label"
+                    (case model.language of
+                        Fi ->
+                            "Poistu esitystilasta"
+
+                        En ->
+                            "Leave presentation"
+                    )
+                , onClick ExitPresentation
+                , Attr.style "background" "transparent"
+                , Attr.style "border" "1px solid rgba(255, 255, 255, 0.2)"
+                , Attr.style "color" "rgba(255, 255, 255, 0.6)"
+                , Attr.style "min-width" "36px"
+                , Attr.style "min-height" "36px"
+                , Attr.style "cursor" "pointer"
+                ]
+                [ Icon.feather "minimize" ]
+            ]
+        , if waiting then
+            presentationLobby model c (height - headerPx) shortUrl url
+
+          else
+            div
+                [ Attr.attribute "data-testid" "presentation-grid"
+                , Attr.attribute "data-cols" (String.fromInt fit.cols)
+                , Attr.style "flex" "1"
+                , Attr.style "display" "grid"
+                , Attr.style "grid-template-columns" ("repeat(" ++ String.fromInt fit.cols ++ ", " ++ String.fromInt fit.cardWidth ++ "px)")
+                , Attr.style "gap" "8px"
+                , Attr.style "padding" (String.fromInt pad ++ "px")
+                , Attr.style "justify-content" "center"
+                , Attr.style "align-content" "start"
+                , Attr.style "overflow" "hidden"
+                ]
+                (List.map (competitionCard model c (Just fit.cardWidth)) seats)
+        ]
+
+
+presentationQrBadge : Int -> String -> Html Msg
+presentationQrBadge size url =
+    case QRCode.fromString url of
+        Ok qr ->
+            div
+                [ Attr.attribute "data-testid" "presentation-qr-badge"
+                , Attr.style "width" (String.fromInt size ++ "px")
+                , Attr.style "height" (String.fromInt size ++ "px")
+                , Attr.style "background" "#ffffff"
+                , Attr.style "padding" "4px"
+                , Attr.style "box-sizing" "border-box"
+                , Attr.style "flex-shrink" "0"
+                ]
+                [ QRCode.toSvg [ Svg.Attributes.width "100%", Svg.Attributes.height "100%" ] qr ]
+
+        Err _ ->
+            text ""
+
+
+presentationLobby : Model -> Competition -> Int -> String -> String -> Html Msg
+presentationLobby model c bodyHeight shortUrl url =
+    let
+        qrSize =
+            clamp 160 720 (min (bodyHeight * 7 // 10) (model.windowWidth * 45 // 100))
+
+        t fi en =
+            case model.language of
+                Fi ->
+                    fi
+
+                En ->
+                    en
+    in
+    div
+        [ Attr.attribute "data-testid" "presentation-lobby"
+        , Attr.style "flex" "1"
+        , Attr.style "display" "flex"
+        , Attr.style "flex-wrap" "wrap"
+        , Attr.style "align-items" "center"
+        , Attr.style "justify-content" "center"
+        , Attr.style "gap" "4vw"
+        , Attr.style "padding" "16px"
+        , Attr.style "overflow" "hidden"
+        ]
+        [ case QRCode.fromString url of
+            Ok qr ->
+                div
+                    [ Attr.attribute "data-testid" "presentation-qr"
+                    , Attr.style "width" (String.fromInt qrSize ++ "px")
+                    , Attr.style "height" (String.fromInt qrSize ++ "px")
+                    , Attr.style "background" "#ffffff"
+                    , Attr.style "padding" "16px"
+                    , Attr.style "box-sizing" "border-box"
+                    ]
+                    [ QRCode.toSvg [ Svg.Attributes.width "100%", Svg.Attributes.height "100%" ] qr ]
+
+            Err _ ->
+                text ""
+        , div
+            [ Attr.style "display" "flex"
+            , Attr.style "flex-direction" "column"
+            , Attr.style "gap" "16px"
+            , Attr.style "max-width" "40vw"
+            ]
+            [ div [ Attr.style "font-size" "clamp(20px, 3.5vh, 48px)", Attr.style "font-weight" "700" ]
+                [ text (t "Liity kisaan" "Join the competition") ]
+            , div
+                [ Attr.attribute "data-testid" "presentation-link"
+                , Attr.style "font-size" "clamp(16px, 3vh, 40px)"
+                , Attr.style "font-family" "monospace"
+                , Attr.style "overflow-wrap" "anywhere"
+                ]
+                [ text shortUrl ]
+            , div [ Attr.attribute "data-testid" "presentation-seats", Attr.style "font-size" "clamp(18px, 4vh, 56px)", Attr.style "font-weight" "800" ]
+                [ text (competitionSeatsText c ++ t " paikkaa varattu" " seats taken") ]
+            , div [ Attr.style "display" "flex", Attr.style "flex-wrap" "wrap", Attr.style "gap" "6px", Attr.style "max-height" "30vh", Attr.style "overflow" "hidden" ]
+                (List.map
+                    (\seat ->
+                        span
+                            [ Attr.style "padding" "4px 10px"
+                            , Attr.style "border-radius" "9999px"
+                            , Attr.style "background" "rgba(255, 255, 255, 0.12)"
+                            , Attr.style "font-size" "clamp(12px, 2vh, 24px)"
+                            ]
+                            [ text (seatTitle seat) ]
+                    )
+                    (Competition.sortedSeats c)
+                )
+            ]
+        ]
+
+
+competitionSeatsText : Competition -> String
+competitionSeatsText c =
+    let
+        taken =
+            Maybe.map .seatsTaken c.counts |> Maybe.withDefault (Dict.size c.seats)
+
+        max =
+            case ( c.counts, c.schedule ) of
+                ( Just counts, _ ) ->
+                    counts.maxParticipants
+
+                ( Nothing, Just schedule ) ->
+                    schedule.maxParticipants
+
+                _ ->
+                    0
+    in
+    String.fromInt taken ++ " / " ++ String.fromInt max

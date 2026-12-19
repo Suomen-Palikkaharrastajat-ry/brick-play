@@ -286,3 +286,114 @@ CPU: decoding/validating ≤ 3000 placements is sub-millisecond-ish; well inside
   server would reject the starter's own content (`not_in_kit`).
 - Conservative fix on the client (no protocol change): before encoding a competition starter, brick-play
   glues every transitively glued placement directly. The submodel fixture is built that way.
+
+## 13. Addendum: rate limiting (orchestrator, normative)
+WP-A:
+- **Edge per-IP limits** with the Workers Rate Limiting binding (`[[ratelimits]]` in wrangler.toml; verify the current config syntax in the installed wrangler's docs/types). Key = `CF-Connecting-IP` (fallback "unknown"). `POST /competition/create`: 5/60 s; competition WS upgrades: 30/60 s. Over limit → HTTP 429 `{"error","code":"rate_limited"}` (for WS: accept, send `error rate_limited` + close 4029 is not possible pre-upgrade without accepting — choose: reject upgrade with 429 before forwarding to the DO). If the binding is absent (local dev/tests), skip limiting.
+- **Global quota DO** `CompetitionQuota` (singleton `idFromName("global")`, SQLite, migration in the same v3 tag): `reserve(now)` on create → max 30 creations per UTC day and max 10 *active* competitions (created, not yet past `endAt`); release/expire by endAt. Over → 429 `{"code":"quota_exceeded"}`. Limits configurable via env vars `COMPETITION_DAILY_CREATES`, `COMPETITION_MAX_ACTIVE`.
+- **Per-socket limits in CompetitionRoom**: token bucket 10 msg/s burst, 60 msg/10 s sustained (ping auto-responses don't count); exceeding → `error rate_limited` + close **4029**. Max 5 `join`/`host_auth` attempts per socket (then `error rate_limited` + 4029). Pending (unjoined, unspectating) sockets: max 3 messages, then close 4029.
+- **Cleanup tightening**: startAt ≤ now + 7 days (was 30); a competition with zero seats ever taken is purged at endAt + 2 h (else endAt + 7 d).
+- **Optional organizer code**: if env secret `ORGANIZER_CODE` is set, create requires body field `organizerCode` equal (constant-time) → else 403 `{"code":"organizer_code_required"}` (missing) / `{"code":"organizer_code_invalid"}`. Unset → field ignored.
+- Add codes `rate_limited`, `quota_exceeded`, `organizer_code_required`, `organizer_code_invalid` to §3 error list; tests for each (unit for buckets/quota logic, integration where feasible).
+WP-B:
+- `createCompetition` passes optional `organizerCode`; maps 429/403 codes to `createFailed{error: code}`; ShareModal shows localized messages for `rate_limited` / `quota_exceeded` ("Liian monta kisaa juuri nyt, yritä myöhemmin" / "Too many competitions right now, try again later") and, on `organizer_code_required`/`_invalid`, reveals an "Järjestäjän koodi / Organizer code" field (remember it in localStorage `brickplay.organizerCode`) and lets the user retry.
+- CompetitionClient: on close 4029 back off ≥ 10 s (with jitter) before reconnecting; never tight-loop.
+
+## 14. Addendum: TOTP organizer gate (replaces the ORGANIZER_CODE bullet of §13)
+WP-A:
+- Secret `COMPETITION_TOTP_SEEDS` = comma-separated `label:BASE32SEED` (label `[a-z0-9_-]{1,32}`, seed RFC 4648 base32, ≥ 16 bytes decoded). Unset/empty → no gate (field ignored). Malformed secret → create returns 500 `{"code":"server_misconfigured"}` (log it), never "open".
+- Create body field `totp` (6 digits). Missing → 403 `{"code":"totp_required"}`; wrong → 403 `{"code":"totp_invalid"}`. RFC 6238: HMAC-SHA1 via Web Crypto, 30 s step, 6 digits, accept steps −1/0/+1, check against every seed, constant-time compare of the 6-char strings. Store the matching label in meta `created_by`.
+- Brute-force guard (exact, in `CompetitionQuota`): count failed TOTP attempts per IP per rolling hour; ≥ 5 → 429 `{"code":"rate_limited"}` before checking the code. Log (console) when global failures exceed 50/hour; no global lockout. No replay blocking.
+- `scripts/totp-new.ts` + npm script `totp:new -- <label>`: generate 20-byte random seed, print base32 seed, `otpauth://totp/Palikkaharrastajat:<label>?secret=…&issuer=Palikkaharrastajat&algorithm=SHA1&digits=6&period=30`, and the line to append to the secret; terminal QR only if a QR lib is already available (else skip, print the URI).
+- Tests with RFC 6238 Appendix B SHA-1 vectors (seed "12345678901234567890"), ±1 window, multi-seed + label, missing/invalid/misconfigured, per-IP failure lockout.
+- Error codes `totp_required`, `totp_invalid`, `server_misconfigured` replace `organizer_code_required` / `organizer_code_invalid`. README: enrollment + rotation/revocation steps.
+WP-B:
+- Replace the organizer-code UI: on `totp_required`/`totp_invalid` show a "Varmistuskoodi / Verification code" field (6 digits, `inputmode="numeric"`, `autocomplete="one-time-code"`), not persisted; `createCompetition` sends `totp`. Localized messages for invalid code and rate limit. Tests updated accordingly.
+
+## 15. Addendum: simplify create limits when TOTP is on (orchestrator, normative)
+- WP-A: the global `CompetitionQuota` create caps (daily creates / max active) and the per-IP `POST /competition/create` edge limit apply **only when `COMPETITION_TOTP_SEEDS` is unset/empty**. With TOTP configured, creation is gated only by the TOTP check and its per-IP failed-attempt lockout (§14). Everything else in §13 (WS-upgrade per-IP limit, per-socket buckets + 4029, join/host_auth attempt caps, pending-socket cap, cleanup tightening) stays unconditional. Tests: quota enforced without seeds, bypassed with seeds.
+- WP-B: no change.
+
+## WP-A deviations / notes
+
+Implemented on notes `claude/competition-room` (not pushed, not deployed). Message names, fields, error and
+close codes are as in §3/§13/§14/§15; the points below are choices where the spec was silent or a detail differs.
+
+### Payload codec (§4) — verified against `HashPayload.elm`
+- §4.1 matches the Elm encoder/decoder byte for byte (header flags, `ensureDat`, u16LE colours, glued → loose →
+  kit → submodels order, per-list delta reset, zigzag LEB128, rotation layouts). All 32 shared fixture payloads
+  and 36 cases pass in TS; a test-only TS encoder reproduces every Elm-built payload's bytes exactly.
+- Elm details the plan doesn't state: names are UTF-8 (`getStringWidth`), not only ASCII; Elm decodes rotation
+  mode 3 as a quaternion and an orthogonal index 24–31 as identity, and `encodeRotation` never writes yaw
+  (mode 1). TS treats mode 3, index > 23, bit 5 set in modes 0/1, non-zero low bits in mode 2, a kit flag without
+  puzzle mode, invalid UTF-8 and the other §4.1 cases as `malformed` (the encoder never produces any of them).
+- Rotation compare is spec-literal (mode + base exact, yaw/quaternion ±2), agreeing with the fixture case
+  `yaw-glued-rejects-reencoded`. Because such a starter could never accept a build, `POST /competition/create`
+  refuses **set** starters with glued yaw placements (`400 bad_starter`). It also refuses set starters that
+  violate their own kit (`validateBuild(starter, starter)` fails), which would reject every build.
+- `set` check order: mode → kit → submodel names → unglued submodel references → glued base → loose counts
+  (references before glued, so un-gluing a reference is `submodels_changed`, not `glued_changed`). Submodel
+  references match with a port of `LDraw.Parser.normaliseName` (also against `ensureDat(name)`). Zero-count kit
+  entries count as absent. `detail`: `{part,color,allowed,used}` for kit errors, `{part,color,x,y,z}` for glued.
+
+### Room behaviour where §3 is silent
+- `model`/`thumb` **before `startAt`** are ignored silently (no error, no store, no fan-out), so a client that
+  echoes the starter right after `joined` sees no error toast.
+- A new seat starts with `bricks = bricksOf(starter)` (not 0), so spectator cards show the glued base count.
+- Names: control/format characters stripped, trimmed, **truncated** to 24 code points (not rejected); empty →
+  `name_required` on join, `bad_request` on rename.
+- Wrong-role messages: second `join`/`spectate` or `host_auth` before `spectate` → `invalid_state`; participant
+  messages from others → `not_joined`; host messages from non-hosts → `forbidden`; kicking an unknown/kicked
+  seat → `bad_request`; `start_now`/`end_now` in the wrong phase → `invalid_state`.
+- `counts` to spectators are coalesced to ≤ 1/s (timer); after a kick they are sent at once.
+- HTTP errors are `{error, code}`; the origin `403` and `405` stay plain text like the other routes.
+
+### Limits (§13–§15)
+- Create order: TOTP secret parses (else `500 server_misconfigured`) → per-IP create limit (no seeds only) →
+  body/fields/starter (`400`) → with seeds: IP lockout (`429 rate_limited`), missing `totp` → `403 totp_required`
+  (not counted as a failure), wrong or non-6-digit → `403 totp_invalid` (counted) → without seeds: quota
+  (`429 quota_exceeded`) → DO (`409 exists`). A `409` doesn't release the existing competition's reservation.
+- The WS per-IP limit rejects the upgrade with HTTP `429` (the browser just sees a failed connection, not 4029),
+  so WP-B should back off on failed connects too, not only on close 4029.
+- Per-socket budgets count every frame that reaches the DO (pending cap: the 4th frame while pending closes
+  4029; the 6th `join`/`host_auth` closes 4029). A client that answers `name_required` more than twice on one
+  socket will hit the pending cap — reconnect for further attempts.
+- Purge: `endAt + 2 h` until the first seat is taken, then `endAt + 7 d`; `start_now`/`end_now` recompute it and
+  update the quota's `end_at` (frees an active slot).
+
+### Tests / verification
+- `npm run test:unit`: 46 tests pass (payload codec + shared fixtures, competition logic, TOTP RFC 4226/6238
+  vectors, CORS). `npm run test:competition`: 129 checks pass against local `wrangler dev` (main suite, quota
+  caps, TOTP gate, malformed secret). `npm run typecheck` clean.
+- `scripts/test-phase2.ts` (pre-existing) already failed on the base commit: its CORS step uses
+  `Origin: http://localhost:5173`, which the default allowlist no longer contains. Unchanged; it runs last in
+  `npm test`.
+- Not verified: production Workers Rate Limiting (only the local simulation), DO eviction/hibernation wakes
+  (wrangler dev doesn't evict; reconstruction is code-reviewed only), the 3 s alarm flush while sockets stay open
+  (flush-on-close and persistence are tested), and the actual purge (hours away).
+
+### Client (§2, §6, §12–§14) — implementation notes
+- Elm event constructors are `WelcomeEvent`, `JoinedEvent`, `CountsEvent`, `ErrorEvent` (the plain names are
+  the payload type aliases); `Seat`, `SeatRemoved`, `Resync`, `SettingsChanged`, `HostOk`, `Status`, `Created`,
+  `CreateFailed`, `Unknown` as planned. Main-level competition tests live in `tests/CompetitionTest.elm`
+  (not `PlayTest.elm`); `NewCompetition` is `ShareModal.ResetGame`; `GridResized` reuses the existing
+  `WindowResized` (onResize + initial `getViewport`).
+- Flags: `competition = {roomId, role: "participant"|"spectator"}`; a host is a spectator whose stored key
+  `competition.js` sends as `host_auth`; Elm switches to host controls only on `host_ok`.
+- No ack exists for an accepted `model`, so "a thumbnail once after the first accepted model" is: the first
+  thumbnail goes 1.5 s after the first sent model unless `rejected_build` arrived (which cancels it).
+  `throttled` does not say which frame it throttled; the client retries the type of the last frame it sent.
+- Close 4001 (replaced by another tab of the same seat) and 1001 (purged) stop reconnecting, like 4003/4004/
+  4008, so two tabs never fight over a seat; the participant sees "Open in another window".
+- A `joined` for the seat this page already had (a reconnect) keeps the local board, which is newer than the
+  server's, and sends it again instead of resetting to `joined.model`.
+- `error ended` while seated only stops sending; before a seat it stops re-joining (overlay "has ended").
+- Names: at most 24 **UTF-16 code units**, never splitting a character (conservative if the server counts code
+  units or code points).
+- `fitGrid` keeps the column count non-decreasing as cards are added (the max of the per-count optimum), which
+  still fits because more columns means fewer rows.
+- Presentation Esc: browsers use Esc to leave fullscreen and may not deliver it to the page; the header's exit
+  button always works, and the presentation layout fills the window even without fullscreen.
+- §13/§14: the organizer-code field was never built; the 6-digit verification code (`totp`) is sent only when
+  complete, never stored, cleared after `totp_invalid` and after success. `rate_limited` / `quota_exceeded` show
+  "Liian monta kisaa juuri nyt, yritä myöhemmin" / "Too many competitions right now, try again later".

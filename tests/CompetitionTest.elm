@@ -1,0 +1,344 @@
+module CompetitionTest exposing (suite)
+
+{-| Competition mode in `Main`: a participant's board and kit come from the
+server and are locked outside building time by the server's clock; spectators
+merge partial seat updates.
+-}
+
+import Competition
+import Dict
+import Expect
+import Html
+import Html.Attributes
+import Json.Encode as Encode
+import LDraw.Document as Document
+import Link
+import Main exposing (Flags, Model, Msg(..), init, remainingCount, update, view)
+import Math.Matrix4 as Mat4
+import Math.Vector3 exposing (vec3)
+import Test exposing (Test, describe, test)
+import Test.Html.Query as Query
+import Test.Html.Selector as Selector
+import Time
+
+
+suite : Test
+suite =
+    describe "Competition in Main"
+        [ participantTests
+        , spectatorTests
+        ]
+
+
+startAt : Int
+startAt =
+    1766150400000
+
+
+endAt : Int
+endAt =
+    startAt + 15 * 60000
+
+
+flags : String -> Maybe { roomId : String, role : String } -> Flags
+flags hash competition =
+    { ldrawBase = "/ldraw"
+    , ldrawFallbackBase = ""
+    , initialHash = hash
+    , initialBytes = Nothing
+    , supportsPointerEvents = True
+    , hintSeen = False
+    , coarsePointer = False
+    , language = Just "en"
+    , testApiEnabled = False
+    , baseUrl = Just "https://example.com/"
+    , playerName = Just "Aino"
+    , competition = competition
+    }
+
+
+kit : List { part : String, color : Int, count : Int }
+kit =
+    [ { part = "3001.dat", color = 14, count = 10 } ]
+
+
+setStarter : List Int
+setStarter =
+    Link.setSharePayload Document.empty kit
+
+
+settingsJson : Encode.Value
+settingsJson =
+    Encode.object
+        [ ( "maxParticipants", Encode.int 2 )
+        , ( "startAt", Encode.int startAt )
+        , ( "endAt", Encode.int endAt )
+        , ( "buildMinutes", Encode.int 15 )
+        ]
+
+
+send : List ( String, Encode.Value ) -> Model -> Model
+send fields model =
+    Tuple.first (update (CompetitionEvent (Encode.object fields)) model)
+
+
+welcome : List Int -> Model -> Model
+welcome starter =
+    send
+        [ ( "type", Encode.string "welcome" )
+        , ( "roomId", Encode.string "K7P2X4Q" )
+        , ( "now", Encode.int startAt )
+        , ( "kind", Encode.string "set" )
+        , ( "settings", settingsJson )
+        , ( "seatsTaken", Encode.int 0 )
+        , ( "starterBytes", Encode.list Encode.int starter )
+        ]
+
+
+joined : List ( String, Encode.Value ) -> Model -> Model
+joined extra =
+    send
+        ([ ( "type", Encode.string "joined" )
+         , ( "seat", Encode.int 1 )
+         , ( "name", Encode.string "Aino" )
+         , ( "resumed", Encode.bool False )
+         , ( "now", Encode.int startAt )
+         , ( "settings", settingsJson )
+         , ( "bricks", Encode.int 0 )
+         ]
+            ++ extra
+        )
+
+
+{-| Local and server clocks agree; `at` moves the local clock.
+-}
+at : Int -> Model -> Model
+at millis model =
+    Tuple.first (update (CompetitionClock millis (Time.millisToPosix millis)) model)
+
+
+{-| A participant link that still carries an old free-building payload: it must
+be ignored.
+-}
+participant : Model
+participant =
+    Tuple.first
+        (init
+            (flags ("#/game/K7P2X4Q/b/" ++ "QkYBAAAAAAA")
+                (Just { roomId = "K7P2X4Q", role = "participant" })
+            )
+        )
+
+
+addFirst : Model -> Model
+addFirst model =
+    case model.inventory of
+        first :: _ ->
+            Tuple.first (update (AddPart first) model)
+
+        [] ->
+            model
+
+
+seated : Model
+seated =
+    participant |> welcome setStarter |> joined [] |> at (startAt + 5000)
+
+
+participantTests : Test
+participantTests =
+    describe "participant"
+        [ test "the route opens a participant with an empty free board and the stored name" <|
+            \_ ->
+                Expect.equal ( Just Competition.Participant, True, [] )
+                    ( Maybe.map .role participant.competition, participant.free, participant.inventory )
+        , test "welcome's set starter gives the counted dock from the server kit, whatever the URL said" <|
+            \_ ->
+                let
+                    welcomed =
+                        welcome setStarter participant
+                in
+                Expect.equal ( False, kit ) ( welcomed.free, welcomed.inventory )
+        , test "building is locked before joining, even during building time" <|
+            \_ ->
+                Expect.equal 10 (remainingCount (addFirst (participant |> welcome setStarter |> at (startAt + 5000))))
+        , test "building is open while seated and building" <|
+            \_ -> Expect.equal 9 (remainingCount (addFirst seated))
+        , test "building is locked before the start" <|
+            \_ -> Expect.equal 10 (remainingCount (addFirst (at (startAt - 5000) seated)))
+        , test "the server clock decides, not the device clock" <|
+            \_ ->
+                let
+                    -- The device is ten minutes behind: by its own clock the
+                    -- competition has not started.
+                    skewed =
+                        participant
+                            |> welcome setStarter
+                            |> joined []
+                            |> (\m -> Tuple.first (update (CompetitionClock (startAt + 5000) (Time.millisToPosix (startAt + 5000 - 600000))) m))
+                in
+                Expect.equal 9 (remainingCount (addFirst skewed))
+        , test "after the end building is locked and the final build is marked sent" <|
+            \_ ->
+                let
+                    ended =
+                        seated |> addFirst |> at endAt
+                in
+                Expect.all
+                    [ \m -> Expect.equal 9 (remainingCount (addFirst m))
+                    , \m -> Expect.equal (Just True) (Maybe.map .finalSent m.competition)
+                    ]
+                    ended
+        , test "joined with a stored model restores it" <|
+            \_ ->
+                let
+                    built =
+                        Document.empty
+                            |> Document.addPlacement "" { part = "3001.dat", color = 14, matrix = Mat4.makeTranslate (vec3 0 -24 0) }
+                            |> Tuple.first
+
+                    restored =
+                        participant
+                            |> welcome setStarter
+                            |> joined [ ( "bytes", Encode.list Encode.int (Link.partialSetPayload built kit) ) ]
+                            |> at (startAt + 5000)
+                in
+                Expect.equal 9 (remainingCount restored)
+        , test "resync replaces the board with the last accepted build" <|
+            \_ ->
+                let
+                    edited =
+                        seated |> addFirst |> addFirst
+
+                    resynced =
+                        send [ ( "type", Encode.string "resync" ), ( "bytes", Encode.list Encode.int setStarter ) ] edited
+                in
+                Expect.equal ( 8, 10 ) ( remainingCount edited, remainingCount resynced )
+        , test "a full competition shows the full notice and stays locked" <|
+            \_ ->
+                let
+                    full =
+                        participant
+                            |> welcome setStarter
+                            |> send [ ( "type", Encode.string "error" ), ( "code", Encode.string "full" ) ]
+                            |> at (startAt + 5000)
+                in
+                Expect.all
+                    [ \m -> Expect.equal 10 (remainingCount (addFirst m))
+                    , \m ->
+                        view m
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "game-overlay-title") ]
+                            |> Query.has [ Selector.text "The competition is full" ]
+                    ]
+                    full
+        , test "name_required shows the name prompt" <|
+            \_ ->
+                participant
+                    |> welcome setStarter
+                    |> send [ ( "type", Encode.string "error" ), ( "code", Encode.string "name_required" ) ]
+                    |> view
+                    |> Query.fromHtml
+                    |> Query.has [ Selector.attribute (attr "name-prompt") ]
+        ]
+
+
+spectator : Model
+spectator =
+    Tuple.first (init (flags "#/game/K7P2X4Q/watch" (Just { roomId = "K7P2X4Q", role = "spectator" })))
+        |> welcome setStarter
+
+
+seat : List ( String, Encode.Value ) -> Model -> Model
+seat extra =
+    send
+        ([ ( "type", Encode.string "seat" )
+         , ( "seat", Encode.int 3 )
+         , ( "name", Encode.string "Veeti" )
+         , ( "online", Encode.bool True )
+         , ( "bricks", Encode.int 2 )
+         ]
+            ++ extra
+        )
+
+
+spectatorTests : Test
+spectatorTests =
+    describe "spectator"
+        [ test "a partial seat keeps the thumbnail when only the model changes" <|
+            \_ ->
+                let
+                    watched =
+                        spectator
+                            |> seat [ ( "bytes", Encode.list Encode.int [ 1 ] ), ( "thumb", Encode.string "data:image/webp;base64,AA" ) ]
+                            |> seat [ ( "bytes", Encode.list Encode.int [ 2 ] ), ( "bricks", Encode.int 5 ) ]
+                            |> seat [ ( "online", Encode.bool False ) ]
+                in
+                Expect.equal
+                    (Just { seat = 3, name = "Veeti", online = False, bricks = 2, bytes = [ 2 ], thumbnail = "data:image/webp;base64,AA", modelAt = Nothing })
+                    (watched.competition |> Maybe.andThen (\c -> Dict.get 3 c.seats))
+        , test "seat_removed drops the card" <|
+            \_ ->
+                spectator
+                    |> seat []
+                    |> send [ ( "type", Encode.string "seat_removed" ), ( "seat", Encode.int 3 ) ]
+                    |> .competition
+                    |> Maybe.map (.seats >> Dict.isEmpty)
+                    |> Expect.equal (Just True)
+        , test "the grid shows the seat with name, number and bricks; host_ok adds kick" <|
+            \_ ->
+                let
+                    watched =
+                        spectator |> seat []
+                in
+                Expect.all
+                    [ \m ->
+                        view m
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "competition-card") ]
+                            |> Query.has [ Selector.text "Veeti #3", Selector.text "· 2 bricks" ]
+                    , \m ->
+                        view m
+                            |> Query.fromHtml
+                            |> Query.hasNot [ Selector.attribute (attr "kick-seat-btn") ]
+                    , \m ->
+                        view (send [ ( "type", Encode.string "host_ok" ) ] m)
+                            |> Query.fromHtml
+                            |> Query.has [ Selector.attribute (attr "kick-seat-btn") ]
+                    ]
+                    watched
+        , test "presentation mode shows the QR lobby while waiting" <|
+            \_ ->
+                spectator
+                    |> seat []
+                    |> at (startAt - 60000)
+                    |> update TogglePresentation
+                    |> Tuple.first
+                    |> view
+                    |> Query.fromHtml
+                    |> Expect.all
+                        [ Query.has [ Selector.attribute (attr "presentation-qr") ]
+                        , Query.find [ Selector.attribute (attr "presentation-link") ]
+                            >> Query.has [ Selector.text "example.com/#/game/K7P2X4Q" ]
+                        ]
+        , test "presentation mode fits the cards and shows a corner QR while building" <|
+            \_ ->
+                spectator
+                    |> seat []
+                    |> at (startAt + 60000)
+                    |> update TogglePresentation
+                    |> Tuple.first
+                    |> view
+                    |> Query.fromHtml
+                    |> Expect.all
+                        [ Query.has [ Selector.attribute (attr "presentation-grid") ]
+                        , Query.has [ Selector.attribute (attr "presentation-qr-badge") ]
+                        , Query.find [ Selector.attribute (attr "presentation-timer") ]
+                            >> Query.has [ Selector.text "14:00" ]
+                        ]
+        ]
+
+
+attr : String -> Html.Attribute msg
+attr =
+    Html.Attributes.attribute "data-testid"

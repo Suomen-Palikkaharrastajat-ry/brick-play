@@ -5,6 +5,8 @@ port module Ports exposing
     , broadcastViewersChanged
     , cancelSnapshot
     , captureRender
+    , competitionCommand
+    , competitionEvent
     , copyTextToClipboard
     , copyToClipboard
     , downloadStudioIo
@@ -237,3 +239,17 @@ port dropReverseParticipant : String -> Cmd msg
 {-| Xbox / standard gamepad state snapshots from `gamepad.js`.
 -}
 port gamepadState : (Gamepad.State -> msg) -> Sub msg
+
+
+{-| Competition: a command for `competition.js` (see `docs/plans/competition-mode.md` §6.2):
+`{cmd:"create",settings,starter,totp?}`, `{cmd:"model",bytes,final}`, `{cmd:"setName",name}`,
+`{cmd:"rename",name}`, `{cmd:"kick",seat}`, `{cmd:"startNow"}`, `{cmd:"endNow"}`,
+`{cmd:"fullscreen",on}`.
+-}
+port competitionCommand : Json.Encode.Value -> Cmd msg
+
+
+{-| Competition: a server message (payload base64 already turned into byte
+arrays), a connection `status`, or `created` / `createFailed` (see `BuildGame.eventDecoder`).
+-}
+port competitionEvent : (Json.Decode.Value -> msg) -> Sub msg

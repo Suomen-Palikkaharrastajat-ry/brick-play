@@ -2,6 +2,7 @@ module ShareModal exposing
     ( Build
     , Clock
     , Config
+    , Created
     , Model
     , Msg(..)
     , ShareKind(..)
@@ -13,12 +14,16 @@ module ShareModal exposing
     , computeReverseParticipantUrl
     , computeUrl
     , computeUrlWithLive
+    , createCommand
     , defaultKind
     , defaultReverseRoomId
     , gameBaseKinds
+    , gameErrorText
     , gameHostUrl
     , gameParticipantUrl
     , gameSettings
+    , gameSpectatorUrl
+    , gameStarterPayload
     , generateRoomId
     , hasPlacedUnglued
     , init
@@ -42,8 +47,10 @@ Provides a pure Elm QR code and link generator for builds, supporting:
   - Partially built set (puzzle preserving board progress)
   - Fixed model mode (locked viewing without catalog)
   - Live crafting (real-time broadcast)
-  - Game: a timed building session collected into a host grid, with a seat
-    limit, a start time and a building time (see `BuildGame`)
+  - Competition ("Kisa"): a timed build-off created on the signaling server
+    with a seat limit, a start time, a building time and a starting point;
+    the dialog then shows the participant, spectator and host links (see
+    `BuildGame` and `docs/plans/competition-mode.md`)
 
 Optimized for mobile touch targets (>=44px close/actions, >=48px selector cards)
 and camera readability with a 16px white quiet zone.
@@ -58,6 +65,7 @@ import Html exposing (Html, button, div, h2, text)
 import Html.Attributes as Attr
 import Html.Events
 import I18n exposing (Language(..))
+import Json.Encode as Encode
 import LDraw.Document as Document exposing (Document)
 import Link
 import QRCode
@@ -94,6 +102,19 @@ type alias Model =
     , gameBuildMinutes : Int
     , gameBase : ShareKind
     , clock : Maybe Clock
+    , gameCreated : Maybe Created
+    , gameCreating : Bool
+    , gameError : Maybe String
+    , gameNeedsTotp : Bool
+    , gameTotp : String
+    }
+
+
+{-| A competition the server created: its room and the host key.
+-}
+type alias Created =
+    { roomId : String
+    , hostKey : String
     }
 
 
@@ -119,6 +140,11 @@ type Msg
     | SetGameStartTime String
     | SetGameBuildMinutes String
     | SetGameBase ShareKind
+    | SetGameTotp String
+    | GameCreating
+    | GameCreated Created
+    | GameCreateFailed String
+    | ResetGame
 
 
 {-| Update ShareModal model state.
@@ -192,6 +218,43 @@ update msg model =
         SetGameBase kind ->
             { model | gameBase = kind }
 
+        SetGameTotp raw ->
+            { model | gameTotp = String.filter Char.isDigit raw |> String.left 6 }
+
+        GameCreating ->
+            { model | gameCreating = True, gameError = Nothing }
+
+        GameCreated created ->
+            { model
+                | gameCreated = Just created
+                , gameCreating = False
+                , gameError = Nothing
+                , gameNeedsTotp = False
+                , gameTotp = ""
+                , showQr = True
+            }
+
+        GameCreateFailed code ->
+            { model
+                | gameCreating = False
+                , gameError = Just code
+                , gameNeedsTotp = model.gameNeedsTotp || code == "totp_required" || code == "totp_invalid"
+                , gameTotp =
+                    if code == "totp_invalid" then
+                        ""
+
+                    else
+                        model.gameTotp
+            }
+
+        ResetGame ->
+            { model
+                | gameCreated = Nothing
+                , gameCreating = False
+                , gameError = Nothing
+                , gameTotp = ""
+            }
+
 
 {-| Configuration and callbacks needed to render the modal.
 -}
@@ -213,6 +276,8 @@ type alias Config msg =
     , onCopyHostUrl : msg
     , onToggleQr : msg
     , toMsg : Msg -> msg
+    , onCreateCompetition : msg
+    , onCopyText : String -> msg
     }
 
 
@@ -290,6 +355,11 @@ init kind =
     , gameBuildMinutes = BuildGame.defaultSettings.buildMinutes
     , gameBase = FreeBuilding
     , clock = Nothing
+    , gameCreated = Nothing
+    , gameCreating = False
+    , gameError = Nothing
+    , gameNeedsTotp = False
+    , gameTotp = ""
     }
 
 
@@ -314,6 +384,11 @@ initWithRoomId roomId kind =
     , gameBuildMinutes = BuildGame.defaultSettings.buildMinutes
     , gameBase = FreeBuilding
     , clock = Nothing
+    , gameCreated = Nothing
+    , gameCreating = False
+    , gameError = Nothing
+    , gameNeedsTotp = False
+    , gameTotp = ""
     }
 
 
@@ -411,35 +486,116 @@ gameSettings model =
         model.clock
 
 
-{-| The participant link of a game:
-`${baseUrl}#/game/${roomId}/${settings}/b/${base64url}`
+{-| A competition's participant link: `${baseUrl}#/game/${roomId}`.
 -}
-gameParticipantUrl : Build -> Model -> Maybe String
-gameParticipantUrl build model =
+gameParticipantUrl : String -> String -> String
+gameParticipantUrl baseUrl roomId =
+    cleanBaseUrl baseUrl ++ "#/game/" ++ roomId
+
+
+{-| A competition's spectator link (safe to project): `${baseUrl}#/game/${roomId}/watch`.
+-}
+gameSpectatorUrl : String -> String -> String
+gameSpectatorUrl baseUrl roomId =
+    gameParticipantUrl baseUrl roomId ++ "/watch"
+
+
+{-| A competition's host link (keep it secret): `${baseUrl}#/game/${roomId}/host/${hostKey}`.
+-}
+gameHostUrl : String -> Created -> String
+gameHostUrl baseUrl created =
+    gameParticipantUrl baseUrl created.roomId ++ "/host/" ++ created.hostKey
+
+
+{-| The starting payload a competition is created with: the chosen starting
+point's payload. Every placement that is glued through a glued submodel
+reference is glued directly first, so the server sees the same glued base the
+client locks (`Document.isPlacementGlued` is transitive, the wire format is not).
+-}
+gameStarterPayload : Build -> Model -> List Int
+gameStarterPayload build model =
+    let
+        doc =
+            build.document
+
+        transitivelyGlued =
+            Document.placements doc
+                |> List.filter (\p -> Document.isPlacementGlued p.id doc && not (Document.isGlued p.id doc))
+
+        glued =
+            List.foldl (\p acc -> Document.setGlued True p.id acc) doc transitivelyGlued
+    in
+    payloadFor (effectiveGameBase build model) build.free glued build.inventory
+
+
+{-| The `competitionCommand` that creates the competition, once the clock is known.
+-}
+createCommand : Build -> Model -> Maybe Encode.Value
+createCommand build model =
     gameSettings model
         |> Maybe.map
             (\settings ->
-                cleanBaseUrl build.baseUrl
-                    ++ "#/game/"
-                    ++ model.reverseRoomId
-                    ++ "/"
-                    ++ BuildGame.encode settings
-                    ++ "/b/"
-                    ++ computeBase64 (effectiveGameBase build model) build.free build.document build.inventory
+                Encode.object
+                    ([ ( "cmd", Encode.string "create" )
+                     , ( "settings"
+                       , Encode.object
+                            [ ( "maxParticipants", Encode.int settings.maxParticipants )
+                            , ( "startAt", Encode.int settings.startAt )
+                            , ( "buildMinutes", Encode.int settings.buildMinutes )
+                            ]
+                       )
+                     , ( "starter", Encode.list Encode.int (gameStarterPayload build model) )
+                     ]
+                        ++ (if String.length model.gameTotp == 6 then
+                                [ ( "totp", Encode.string model.gameTotp ) ]
+
+                            else
+                                []
+                           )
+                    )
             )
 
 
-{-| The host grid link of a game: `${baseUrl}#/grid/${roomId}/${settings}`
+{-| A localized message for a `createFailed` error code.
 -}
-gameHostUrl : Build -> Model -> Maybe String
-gameHostUrl build model =
-    gameSettings model
-        |> Maybe.map
-            (\settings ->
-                computeReverseHostUrl build.baseUrl model.reverseRoomId
-                    ++ "/"
-                    ++ BuildGame.encode settings
-            )
+gameErrorText : Language -> String -> String
+gameErrorText lang code =
+    case ( lang, code ) of
+        ( Fi, "rate_limited" ) ->
+            "Liian monta kisaa juuri nyt, yritä myöhemmin."
+
+        ( En, "rate_limited" ) ->
+            "Too many competitions right now, try again later."
+
+        ( Fi, "quota_exceeded" ) ->
+            "Liian monta kisaa juuri nyt, yritä myöhemmin."
+
+        ( En, "quota_exceeded" ) ->
+            "Too many competitions right now, try again later."
+
+        ( Fi, "totp_required" ) ->
+            "Kisan luominen vaatii järjestäjän varmistuskoodin."
+
+        ( En, "totp_required" ) ->
+            "Creating a competition needs an organizer verification code."
+
+        ( Fi, "totp_invalid" ) ->
+            "Varmistuskoodi ei kelpaa. Tarkista koodi ja yritä uudelleen."
+
+        ( En, "totp_invalid" ) ->
+            "The verification code is not valid. Check it and try again."
+
+        ( Fi, "network" ) ->
+            "Kisapalvelimeen ei saatu yhteyttä. Yritä uudelleen."
+
+        ( En, "network" ) ->
+            "Could not reach the competition server. Try again."
+
+        ( Fi, _ ) ->
+            "Kisan luominen epäonnistui (" ++ code ++ "). Yritä uudelleen."
+
+        ( En, _ ) ->
+            "Could not create the competition (" ++ code ++ "). Try again."
 
 
 {-| Convert a share kind to a string for data-testid attributes.
@@ -1733,7 +1889,8 @@ viewParticipantQrCode lang url showQr =
             text ""
 
 
-{-| The Game panel: the room settings, then the participant and host links.
+{-| The Competition panel: the settings and the create button, then (once the
+server created it) the participant, spectator and host links.
 -}
 viewGameColumn : Language -> Config msg -> Model -> List (Html msg)
 viewGameColumn lang config model =
@@ -1746,20 +1903,157 @@ viewGameColumn lang config model =
             }
     in
     viewGameSettings lang config build model
-        :: (case ( gameParticipantUrl build model, gameHostUrl build model ) of
-                ( Just participantUrl, Just hostUrl ) ->
-                    [ viewParticipantCard lang config model participantUrl
-                    , viewHostCard lang config model hostUrl
+        :: (case model.gameCreated of
+                Just created ->
+                    [ viewGameLinkCard lang
+                        config
+                        { testId = "game-participant-card"
+                        , title = localized lang "Osallistujan linkki" "Participant link"
+                        , hint = localized lang "Jaa rakentajille. Jokainen laite saa yhden paikan." "Share with builders. Each device gets one seat."
+                        , url = gameParticipantUrl config.baseUrl created.roomId
+                        , qr = model.showQr
+                        , openLabel = Nothing
+                        }
+                    , viewGameLinkCard lang
+                        config
+                        { testId = "game-spectator-card"
+                        , title = localized lang "Katsojan linkki" "Spectator link"
+                        , hint = localized lang "Näyttää kaikkien rakennelmat. Turvallinen näyttää valkokankaalla." "Shows every build. Safe to put on a projector."
+                        , url = gameSpectatorUrl config.baseUrl created.roomId
+                        , qr = False
+                        , openLabel = Nothing
+                        }
+                    , viewGameLinkCard lang
+                        config
+                        { testId = "game-host-card"
+                        , title = localized lang "Järjestäjän linkki – pidä salassa" "Host link – keep it secret"
+                        , hint = localized lang "Avaa ruudukon järjestäjänä: aloita, lopeta ja poista osallistujia." "Opens the grid as host: start, end and remove participants."
+                        , url = gameHostUrl config.baseUrl created
+                        , qr = False
+                        , openLabel = Just (localized lang "Avaa järjestäjän näkymä" "Open host view")
+                        }
+                    , button
+                        [ Attr.type_ "button"
+                        , Attr.attribute "data-testid" "game-new"
+                        , Html.Events.onClick (config.toMsg ResetGame)
+                        , Attr.style "min-height" "36px"
+                        , Attr.style "padding" "8px 14px"
+                        , Attr.style "border-radius" "6px"
+                        , Attr.style "font-size" "12px"
+                        , Attr.style "font-weight" "600"
+                        , Attr.style "border" ("1px solid " ++ Theme.borderDefault)
+                        , Attr.style "background" Theme.panelSurface
+                        , Attr.style "color" Theme.textPrimary
+                        , Attr.style "cursor" "pointer"
+                        ]
+                        [ text (localized lang "Uusi kisa" "New competition") ]
                     ]
 
-                _ ->
+                Nothing ->
                     []
            )
+
+
+localized : Language -> String -> String -> String
+localized lang fi en =
+    case lang of
+        Fi ->
+            fi
+
+        En ->
+            en
+
+
+viewGameLinkCard :
+    Language
+    -> Config msg
+    -> { testId : String, title : String, hint : String, url : String, qr : Bool, openLabel : Maybe String }
+    -> Html msg
+viewGameLinkCard lang config card =
+    div
+        [ Attr.attribute "data-testid" card.testId
+        , Attr.style "display" "flex"
+        , Attr.style "flex-direction" "column"
+        , Attr.style "gap" "8px"
+        , Attr.style "padding" "12px"
+        , Attr.style "border-radius" "8px"
+        , Attr.style "border" ("1px solid " ++ Theme.borderDefault)
+        , Attr.style "background" Theme.panelSubtleBackground
+        ]
+        ((if card.qr && canGenerateQr card.url then
+            [ viewParticipantQrCode lang card.url True ]
+
+          else
+            []
+         )
+            ++ [ div [ Attr.style "font-size" "13px", Attr.style "font-weight" "600", Attr.style "color" Theme.textPrimary ] [ text card.title ]
+               , div [ Attr.style "font-size" "11px", Attr.style "color" Theme.textMuted, Attr.style "line-height" "1.3" ] [ text card.hint ]
+               , div
+                    [ Attr.style "display" "flex"
+                    , Attr.style "gap" "6px"
+                    , Attr.style "align-items" "center"
+                    ]
+                    [ Html.input
+                        [ Attr.type_ "text"
+                        , Attr.readonly True
+                        , Attr.value card.url
+                        , Attr.attribute "data-testid" (card.testId ++ "-url")
+                        , Attr.style "flex" "1"
+                        , Attr.style "min-width" "0"
+                        , Attr.style "height" "34px"
+                        , Attr.style "padding" "0 10px"
+                        , Attr.style "border-radius" "6px"
+                        , Attr.style "border" ("1px solid " ++ Theme.borderDefault)
+                        , Attr.style "background" Theme.panelSurface
+                        , Attr.style "color" Theme.textPrimary
+                        , Attr.style "font-size" "11px"
+                        , Attr.style "font-family" "monospace"
+                        , Attr.style "box-sizing" "border-box"
+                        ]
+                        []
+                    , viewSquareCopyButton False
+                        (localized lang "Kopioi linkki" "Copy link")
+                        (localized lang "Kopioitu!" "Copied!")
+                        (config.onCopyText card.url)
+                        (card.testId ++ "-copy")
+                    ]
+               ]
+            ++ (case card.openLabel of
+                    Just label ->
+                        [ Html.a
+                            [ Attr.href card.url
+                            , Attr.target "_blank"
+                            , Attr.rel "noopener noreferrer"
+                            , Attr.attribute "data-testid" (card.testId ++ "-open")
+                            , Attr.style "min-height" "36px"
+                            , Attr.style "display" "inline-flex"
+                            , Attr.style "align-items" "center"
+                            , Attr.style "justify-content" "center"
+                            , Attr.style "gap" "8px"
+                            , Attr.style "padding" "8px 14px"
+                            , Attr.style "border-radius" "6px"
+                            , Attr.style "font-weight" "600"
+                            , Attr.style "font-size" "12px"
+                            , Attr.style "text-decoration" "none"
+                            , Attr.style "border" ("1px solid " ++ Theme.borderDefault)
+                            , Attr.style "background" Theme.panelSurface
+                            , Attr.style "color" Theme.textPrimary
+                            ]
+                            [ Icon.feather "grid", text label ]
+                        ]
+
+                    Nothing ->
+                        []
+               )
+        )
 
 
 viewGameSettings : Language -> Config msg -> Build -> Model -> Html msg
 viewGameSettings lang config build model =
     let
+        locked =
+            model.gameCreated /= Nothing || model.gameCreating
+
         baseKinds =
             gameBaseKinds (buildFlags build)
 
@@ -1841,11 +2135,12 @@ viewGameSettings lang config build model =
             (Html.input
                 (Attr.type_ "number"
                     :: Attr.min "1"
-                    :: Attr.max "99"
+                    :: Attr.max (String.fromInt BuildGame.maxParticipantsLimit)
                     :: Attr.step "1"
                     :: Attr.attribute "inputmode" "numeric"
                     :: Attr.value (String.fromInt model.gameMaxParticipants)
                     :: Attr.attribute "data-testid" "game-max-participants"
+                    :: Attr.disabled locked
                     :: Html.Events.onInput (config.toMsg << SetGameMaxParticipants)
                     :: gameInputStyle
                 )
@@ -1863,6 +2158,7 @@ viewGameSettings lang config build model =
                 (Attr.type_ "time"
                     :: Attr.value model.gameStartTime
                     :: Attr.attribute "data-testid" "game-start-time"
+                    :: Attr.disabled locked
                     :: Html.Events.onInput (config.toMsg << SetGameStartTime)
                     :: gameInputStyle
                 )
@@ -1884,6 +2180,7 @@ viewGameSettings lang config build model =
                     :: Attr.attribute "inputmode" "numeric"
                     :: Attr.value (String.fromInt model.gameBuildMinutes)
                     :: Attr.attribute "data-testid" "game-build-minutes"
+                    :: Attr.disabled locked
                     :: Html.Events.onInput (config.toMsg << SetGameBuildMinutes)
                     :: gameInputStyle
                 )
@@ -1901,6 +2198,7 @@ viewGameSettings lang config build model =
                         )
                         (Html.select
                             (Attr.attribute "data-testid" "game-base"
+                                :: Attr.disabled locked
                                 :: Html.Events.onInput
                                     (\v ->
                                         config.toMsg
@@ -1937,6 +2235,92 @@ viewGameSettings lang config build model =
                     ]
                     [ text endsText ]
                ]
+            ++ (if model.gameNeedsTotp && model.gameCreated == Nothing then
+                    [ viewGameField (localized lang "Varmistuskoodi" "Verification code")
+                        (Html.input
+                            (Attr.type_ "text"
+                                :: Attr.attribute "inputmode" "numeric"
+                                :: Attr.attribute "autocomplete" "one-time-code"
+                                :: Attr.attribute "pattern" "[0-9]{6}"
+                                :: Attr.maxlength 6
+                                :: Attr.placeholder "123456"
+                                :: Attr.value model.gameTotp
+                                :: Attr.disabled locked
+                                :: Attr.attribute "data-testid" "game-totp"
+                                :: Html.Events.onInput (config.toMsg << SetGameTotp)
+                                :: gameInputStyle
+                            )
+                            []
+                        )
+                    ]
+
+                else
+                    []
+               )
+            ++ (case model.gameError of
+                    Just code ->
+                        [ div
+                            [ Attr.attribute "data-testid" "game-error"
+                            , Attr.attribute "role" "alert"
+                            , Attr.style "font-size" "12px"
+                            , Attr.style "color" "#b91c1c"
+                            , Attr.style "line-height" "1.3"
+                            ]
+                            [ text (gameErrorText lang code) ]
+                        ]
+
+                    Nothing ->
+                        []
+               )
+            ++ (if model.gameCreated == Nothing then
+                    let
+                        waitingForCode =
+                            model.gameNeedsTotp && String.length model.gameTotp /= 6
+
+                        disabled =
+                            model.gameCreating || model.clock == Nothing || waitingForCode
+                    in
+                    [ button
+                        [ Attr.type_ "button"
+                        , Attr.attribute "data-testid" "game-create"
+                        , Attr.disabled disabled
+                        , Html.Events.onClick config.onCreateCompetition
+                        , Attr.style "min-height" "40px"
+                        , Attr.style "padding" "8px 14px"
+                        , Attr.style "border-radius" "6px"
+                        , Attr.style "border" "none"
+                        , Attr.style "font-size" "14px"
+                        , Attr.style "font-weight" "700"
+                        , Attr.style "background" "var(--color-brand)"
+                        , Attr.style "color" "var(--color-text-on-dark)"
+                        , Attr.style "cursor"
+                            (if disabled then
+                                "default"
+
+                             else
+                                "pointer"
+                            )
+                        , Attr.style "opacity"
+                            (if disabled then
+                                "0.6"
+
+                             else
+                                "1"
+                            )
+                        ]
+                        [ text
+                            (if model.gameCreating then
+                                localized lang "Luodaan kisaa…" "Creating…"
+
+                             else
+                                localized lang "Luo kisa" "Create competition"
+                            )
+                        ]
+                    ]
+
+                else
+                    []
+               )
         )
 
 

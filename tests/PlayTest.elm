@@ -552,6 +552,8 @@ testFlags =
     , language = Just "en"
     , testApiEnabled = False
     , baseUrl = Nothing
+    , playerName = Nothing
+    , competition = Nothing
     }
 
 
