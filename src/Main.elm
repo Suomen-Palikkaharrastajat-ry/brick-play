@@ -5288,10 +5288,10 @@ gameOverlay model =
             if model.reverseStatus == "full" then
                 case model.language of
                     Fi ->
-                        card "Peli on täynnä" "Kaikki paikat on jo varattu."
+                        card "Kisa on täynnä" "Kaikki paikat on jo varattu."
 
                     En ->
-                        card "The game is full" "Every seat is already taken."
+                        card "The competition is full" "Every seat is already taken."
 
             else if model.nowMillis == 0 then
                 text ""
@@ -5314,7 +5314,7 @@ gameOverlay model =
                     BuildGame.Finished ->
                         case model.language of
                             Fi ->
-                                card "Aika loppui!" "Mallisi on lähetetty pelin vetäjälle."
+                                card "Aika loppui!" "Mallisi on lähetetty kisan vetäjälle."
 
                             En ->
                                 card "Time's up!" "Your build has been sent to the host."

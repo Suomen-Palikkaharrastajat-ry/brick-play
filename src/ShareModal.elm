@@ -651,10 +651,10 @@ shareOptionGame : Language -> String
 shareOptionGame lang =
     case lang of
         Fi ->
-            "Peli"
+            "Kisa"
 
         En ->
-            "Game"
+            "Competition"
 
 
 shareOptionGameDesc : Language -> String
@@ -1824,10 +1824,10 @@ viewGameSettings lang config build model =
             [ text
                 (case lang of
                     Fi ->
-                        "Pelin asetukset"
+                        "Kisan asetukset"
 
                     En ->
-                        "Game settings"
+                        "Competition settings"
                 )
             ]
          , viewGameField
