@@ -9,7 +9,6 @@ port module Ports exposing
     , copyToClipboard
     , downloadStudioIo
     , dropReverseParticipant
-    , gameClockOffset
     , gamepadState
     , geometryFlattenFailed
     , geometryFlattened
@@ -215,8 +214,7 @@ port liveError : (String -> msg) -> Sub msg
 port pushReverseSnapshot : { name : String, bytes : List Int, brickCount : Int } -> Cmd msg
 
 
-{-| Participant: Connection state ("connecting", "live", "reconnecting", "ended",
-or "full" when a game room has no free seat).
+{-| Participant: Connection state ("connecting", "live", "reconnecting", "ended").
 -}
 port reverseStatusChanged : (String -> msg) -> Sub msg
 
@@ -229,12 +227,6 @@ port reverseParticipantUpdated : ({ id : String, name : String, bytes : List Int
 {-| Reverse Host: Participant disconnected.
 -}
 port reverseParticipantLeft : (String -> msg) -> Sub msg
-
-
-{-| Game participant: the host's clock minus this device's, in milliseconds,
-so every participant starts and stops on the host's time.
--}
-port gameClockOffset : (Int -> msg) -> Sub msg
 
 
 {-| Reverse Host: Drop / remove a participant and close their WebRTC connection.

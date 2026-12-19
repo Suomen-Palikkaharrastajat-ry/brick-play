@@ -107,7 +107,6 @@ import Base64
 import Browser
 import Browser.Dom
 import Browser.Events
-import BuildGame
 import Bytes exposing (Bytes)
 import Data
 import Dict exposing (Dict)
@@ -261,8 +260,6 @@ type alias Model =
     , reverseHostRoom : Maybe String
     , participants : Dict String Participant
     , inspectedParticipant : Maybe String
-    , game : Maybe BuildGame.Settings
-    , gameClockOffset : Int
     , nowMillis : Int
     , motorSpeed : Float
     , requestedMotorIndex : Maybe Int
@@ -487,7 +484,6 @@ type Msg
     | ReverseParticipantLeft String
     | ReverseParticipantLeftAt String Int
     | ReverseHostTick Time.Posix
-    | GameClockSynced Int
     | InspectParticipant (Maybe String)
     | RemoveParticipant String
     | DismissToast Int
@@ -547,8 +543,7 @@ extractFragment hash =
             hash
 
 
-{-| Parse room ID from #/play/:roomId/b/:base64url or
-#/game/:roomId/:settings/b/:base64url
+{-| Parse room ID from #/play/:roomId/b/:base64url
 -}
 parseReverseParticipantRoom : String -> Maybe String
 parseReverseParticipantRoom hash =
@@ -564,7 +559,7 @@ parseReverseParticipantRoom hash =
             else
                 clean
     in
-    if String.startsWith "play/" stripped || String.startsWith "game/" stripped then
+    if String.startsWith "play/" stripped then
         case String.split "/" stripped of
             _ :: roomId :: _ ->
                 if String.isEmpty roomId then
@@ -580,8 +575,7 @@ parseReverseParticipantRoom hash =
         Nothing
 
 
-{-| Extract the base64url payload string from #/play/:roomId/b/:base64url or
-#/game/:roomId/:settings/b/:base64url
+{-| Extract the base64url payload string from #/play/:roomId/b/:base64url
 -}
 parseReverseParticipantBase64 : String -> Maybe String
 parseReverseParticipantBase64 hash =
@@ -597,30 +591,18 @@ parseReverseParticipantBase64 hash =
             else
                 clean
     in
-    let
-        nonEmpty rest =
-            let
-                b64 =
-                    String.join "/" rest
-            in
-            if String.isEmpty b64 then
-                Nothing
-
-            else
-                Just b64
-    in
     if String.startsWith "play/" stripped then
         case String.split "/" stripped of
             _ :: _ :: "b" :: rest ->
-                nonEmpty rest
+                let
+                    b64 =
+                        String.join "/" rest
+                in
+                if String.isEmpty b64 then
+                    Nothing
 
-            _ ->
-                Nothing
-
-    else if String.startsWith "game/" stripped then
-        case String.split "/" stripped of
-            _ :: _ :: _ :: "b" :: rest ->
-                nonEmpty rest
+                else
+                    Just b64
 
             _ ->
                 Nothing
@@ -724,17 +706,6 @@ participantDisplayName lang customName =
 
             En ->
                 "Builder"
-
-
-{-| The build the share dialog links to.
--}
-shareBuild : Model -> ShareModal.Build
-shareBuild model =
-    { baseUrl = model.baseUrl
-    , free = model.free
-    , document = model.studio.document
-    , inventory = model.inventory
-    }
 
 
 {-| Send participant snapshot through Ports.pushReverseSnapshot.
@@ -964,13 +935,6 @@ init flags =
             , reverseHostRoom = rHostRoom
             , participants = Dict.empty
             , inspectedParticipant = Nothing
-            , game =
-                if rRoom /= Nothing || rHostRoom /= Nothing then
-                    BuildGame.fromHash flags.initialHash
-
-                else
-                    Nothing
-            , gameClockOffset = 0
             , nowMillis = 0
             , motorSpeed = motorRpm
             , requestedMotorIndex = Nothing
@@ -1000,11 +964,12 @@ init flags =
                         Nothing ->
                             []
                    )
-                ++ (if rHostRoom /= Nothing || (rRoom /= Nothing && BuildGame.fromHash flags.initialHash /= Nothing) then
-                        [ Task.perform ReverseHostTick Time.now ]
+                ++ (case rHostRoom of
+                        Just _ ->
+                            [ Task.perform ReverseHostTick Time.now ]
 
-                    else
-                        []
+                        Nothing ->
+                            []
                    )
     in
     ( withTechnicSettings (withTidy initialModel)
@@ -1646,24 +1611,8 @@ asks for the pictures of its new parts when the parts it lists change.
 updateApp : Msg -> Model -> ( Model, Cmd Msg )
 updateApp msg model =
     let
-        ( stepped, cmd ) =
+        ( next, cmd ) =
             step msg model
-
-        -- While a game has not started or has ended, the board stays as it is,
-        -- whichever path tried to edit it.
-        next =
-            if gameLocked model && stepped.studio.document /= model.studio.document then
-                let
-                    steppedStudio =
-                        stepped.studio
-                in
-                { stepped
-                    | studio = { steppedStudio | document = model.studio.document }
-                    , inventory = model.inventory
-                }
-
-            else
-                stepped
 
         settled =
             settle model next
@@ -2239,7 +2188,7 @@ step msg model =
             ( model, Cmd.none )
 
         StudioMsg studioMsg ->
-            if model.viewerRoom /= Nothing || gameLocked model then
+            if model.viewerRoom /= Nothing then
                 let
                     ( nextStudio, studioCmd, _ ) =
                         Core.update studioMsg model.studio
@@ -2882,8 +2831,7 @@ step msg model =
                         }
             in
             ( syncKeyPause { model | menuOpen = False, shareModal = Just (ShareModal.init initialKind) }
-            , Task.map2 (\zone posix -> ShareModalMsg (ShareModal.SetClock zone posix)) Time.here Time.now
-                |> Task.perform identity
+            , Cmd.none
             )
 
         CloseShareModal ->
@@ -2902,7 +2850,7 @@ step msg model =
                                 , copiedParticipant = False
                                 , copiedHost = False
                                 , reverseSharing =
-                                    if kind == ShareModal.LivePreview || kind == ShareModal.Game then
+                                    if kind == ShareModal.LivePreview then
                                         False
 
                                     else
@@ -2970,12 +2918,7 @@ step msg model =
                 Just sm ->
                     let
                         url =
-                            if sm.selected == ShareModal.Game then
-                                ShareModal.gameParticipantUrl (shareBuild model) sm
-                                    |> Maybe.withDefault ""
-
-                            else
-                                ShareModal.computeReverseParticipantUrl model.baseUrl sm.reverseRoomId sm.selected model.free model.studio.document model.inventory
+                            ShareModal.computeReverseParticipantUrl model.baseUrl sm.reverseRoomId sm.selected model.free model.studio.document model.inventory
                     in
                     ( { model | shareModal = Just { sm | copiedParticipant = True } }
                     , Cmd.batch
@@ -3017,12 +2960,7 @@ step msg model =
                 Just sm ->
                     let
                         url =
-                            if sm.selected == ShareModal.Game then
-                                ShareModal.gameHostUrl (shareBuild model) sm
-                                    |> Maybe.withDefault ""
-
-                            else
-                                ShareModal.computeReverseHostUrl model.baseUrl sm.reverseRoomId
+                            ShareModal.computeReverseHostUrl model.baseUrl sm.reverseRoomId
                     in
                     ( { model | shareModal = Just { sm | copiedHost = True } }
                     , Cmd.batch
@@ -3285,26 +3223,14 @@ step msg model =
 
                         Nothing ->
                             Nothing
-
-                ticked =
-                    { model
-                        | nowMillis = now
-                        , participants = updatedParticipants
-                        , inspectedParticipant = newInspected
-                    }
             in
-            if gameLocked ticked && not (gameLocked model) then
-                -- Building time ran out: drop the selection and ring, and send
-                -- the final build to the host.
-                ( { ticked | studio = Core.clearSelection ticked.studio, ringPart = Nothing }
-                , pushReverseSnapshotFor ticked
-                )
-
-            else
-                ( ticked, Cmd.none )
-
-        GameClockSynced offset ->
-            ( { model | gameClockOffset = offset }, Cmd.none )
+            ( { model
+                | nowMillis = now
+                , participants = updatedParticipants
+                , inspectedParticipant = newInspected
+              }
+            , Cmd.none
+            )
 
         InspectParticipant maybeId ->
             case maybeId of
@@ -3443,25 +3369,21 @@ clear of every piece already placed.
 -}
 placePart : String -> Int -> String -> Model -> ( Model, Cmd Msg )
 placePart file color name model =
-    if gameLocked model then
-        ( model, Cmd.none )
+    let
+        ( nextStudio, studioCmd, events ) =
+            case Placement.targetFor file model.studio of
+                Placement.AtPlacement matrix ->
+                    Core.addPartAt file color matrix model.studio
 
-    else
-        let
-            ( nextStudio, studioCmd, events ) =
-                case Placement.targetFor file model.studio of
-                    Placement.AtPlacement matrix ->
-                        Core.addPartAt file color matrix model.studio
+                Placement.OnGround spot ->
+                    Core.addPart file color spot model.studio
 
-                    Placement.OnGround spot ->
-                        Core.addPart file color spot model.studio
-
-            nextModel =
-                { model | studio = nextStudio, lastTapped = Just name }
-        in
-        ( nextModel
-        , Cmd.batch [ Cmd.map StudioMsg studioCmd, handleCoreEvents events ]
-        )
+        nextModel =
+            { model | studio = nextStudio, lastTapped = Just name }
+    in
+    ( nextModel
+    , Cmd.batch [ Cmd.map StudioMsg studioCmd, handleCoreEvents events ]
+    )
 
 
 {-| Active animation state when machine is running in Technic mode.
@@ -3935,7 +3857,7 @@ syncKeyPause model =
 -}
 runCore : (Core.Model -> ( Core.Model, Cmd Core.Msg, List Core.Event )) -> Model -> ( Model, Cmd Msg )
 runCore edit model =
-    if model.viewerRoom /= Nothing || gameLocked model then
+    if model.viewerRoom /= Nothing then
         ( model, Cmd.none )
 
     else
@@ -4164,13 +4086,13 @@ subscriptions model =
         , Ports.reverseStatusChanged ReverseStatusChanged
         , Ports.reverseParticipantUpdated ReverseParticipantUpdated
         , Ports.reverseParticipantLeft ReverseParticipantLeft
-        , Ports.gameClockOffset GameClockSynced
         , Ports.gamepadState GamepadUpdated
-        , if model.reverseHostRoom /= Nothing || (model.reverseParticipantRoom /= Nothing && model.game /= Nothing) then
-            Time.every 1000 ReverseHostTick
+        , case model.reverseHostRoom of
+            Just _ ->
+                Time.every 1000 ReverseHostTick
 
-          else
-            Sub.none
+            Nothing ->
+                Sub.none
         , if model.playing || Gamepad.isConnected model.gamepad then
             Browser.Events.onAnimationFrameDelta Tick
 
@@ -4265,7 +4187,6 @@ viewNormalBuilder model =
 
                     Nothing ->
                         text ""
-                , gameTimerPill model
                 , if technicMode model then
                     technicControls model
 
@@ -4289,9 +4210,6 @@ viewNormalBuilder model =
 
         -- 3D WebGL Canvas
         , Html.map StudioMsg (viewCanvas model)
-
-        -- A game's countdown or final notice, over the (locked) board
-        , hideForCamera (gameOverlay model)
 
         -- The context ring beside the selected part, over the canvas
         , hideForCamera (ringView model)
@@ -4373,7 +4291,6 @@ viewNormalBuilder model =
                     , onCopyParticipantUrl = CopyParticipantUrl
                     , onCopyHostUrl = CopyHostUrl
                     , onToggleQr = ToggleShareQr
-                    , toMsg = ShareModalMsg
                     }
                     sm
 
@@ -4537,22 +4454,8 @@ viewReverseGrid model roomId =
                     [ Attr.class "text-sm font-medium"
                     , Attr.style "color" "rgba(255, 255, 255, 0.65)"
                     ]
-                    [ text
-                        (case model.game of
-                            Just settings ->
-                                activeCountText ++ " / " ++ String.fromInt settings.maxParticipants
-
-                            Nothing ->
-                                activeCountText
-                        )
-                    ]
+                    [ text activeCountText ]
                 ]
-            , case model.game of
-                Just settings ->
-                    gameHostStatus model settings
-
-                Nothing ->
-                    text ""
             ]
         , -- Main body
           div [ Attr.class "flex-1 flex flex-col p-1 sm:p-1.5" ]
@@ -5135,192 +5038,6 @@ reverseParticipantBadge model roomId =
         , span [ Attr.style "opacity" "0.5" ] [ text "·" ]
         , span [] [ text nameText ]
         ]
-
-
-{-| The game phase in words, with its countdown.
--}
-gamePhaseText : Language -> BuildGame.Phase -> String
-gamePhaseText lang phase =
-    case ( lang, phase ) of
-        ( Fi, BuildGame.Waiting ms ) ->
-            "Alkaa " ++ BuildGame.formatCountdown ms ++ " kuluttua"
-
-        ( En, BuildGame.Waiting ms ) ->
-            "Starts in " ++ BuildGame.formatCountdown ms
-
-        ( Fi, BuildGame.Building ms ) ->
-            "Aikaa jäljellä " ++ BuildGame.formatCountdown ms
-
-        ( En, BuildGame.Building ms ) ->
-            "Time left " ++ BuildGame.formatCountdown ms
-
-        ( Fi, BuildGame.Finished ) ->
-            "Aika loppui"
-
-        ( En, BuildGame.Finished ) ->
-            "Time's up"
-
-
-{-| The game status on the host's grid header.
--}
-gameHostStatus : Model -> BuildGame.Settings -> Html Msg
-gameHostStatus model settings =
-    let
-        phase =
-            BuildGame.phase model.nowMillis settings
-    in
-    span
-        [ Attr.attribute "data-testid" "game-host-status"
-        , Attr.class "inline-flex items-center px-3 py-1 rounded-sm text-sm font-bold tabular-nums"
-        , Attr.style "background" (gamePhaseColour phase)
-        , Attr.style "color" "#ffffff"
-        ]
-        [ text
-            (if model.nowMillis == 0 then
-                ""
-
-             else
-                gamePhaseText model.language phase
-            )
-        ]
-
-
-gamePhaseColour : BuildGame.Phase -> String
-gamePhaseColour phase =
-    case phase of
-        BuildGame.Waiting _ ->
-            "#2563eb"
-
-        BuildGame.Building ms ->
-            if ms <= 60000 then
-                "#dc2626"
-
-            else
-                "#16a34a"
-
-        BuildGame.Finished ->
-            "#6b7280"
-
-
-{-| A game participant's countdown pill in the toolbar row.
--}
-gameTimerPill : Model -> Html Msg
-gameTimerPill model =
-    case ( model.reverseParticipantRoom, model.game ) of
-        ( Just _, Just settings ) ->
-            if model.nowMillis == 0 then
-                text ""
-
-            else
-                let
-                    phase =
-                        BuildGame.phase (gameNow model) settings
-                in
-                div
-                    [ Attr.attribute "data-testid" "game-timer"
-                    , Attr.style "display" "inline-flex"
-                    , Attr.style "align-items" "center"
-                    , Attr.style "gap" "6px"
-                    , Attr.style "padding" "4px 10px"
-                    , Attr.style "border-radius" "9999px"
-                    , Attr.style "background" (gamePhaseColour phase)
-                    , Attr.style "color" "#ffffff"
-                    , Attr.style "font-size" "13px"
-                    , Attr.style "font-weight" "700"
-                    , Attr.style "font-variant-numeric" "tabular-nums"
-                    , Attr.style "pointer-events" "auto"
-                    ]
-                    [ FeatherIcons.clock |> FeatherIcons.withSize 14 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ]
-                    , text (gamePhaseText model.language phase)
-                    ]
-
-        _ ->
-            text ""
-
-
-{-| A game participant's notice over the board while building is closed:
-waiting for the start, time's up, or the room is full. Clicks pass through to
-the 3D view, so the camera still moves.
--}
-gameOverlay : Model -> Html Msg
-gameOverlay model =
-    case ( model.reverseParticipantRoom, model.game ) of
-        ( Just _, Just settings ) ->
-            let
-                phase =
-                    BuildGame.phase (gameNow model) settings
-
-                card title body =
-                    div
-                        [ Attr.attribute "data-testid" "game-overlay"
-                        , Attr.style "position" "absolute"
-                        , Attr.style "inset" "0"
-                        , Attr.style "display" "flex"
-                        , Attr.style "align-items" "center"
-                        , Attr.style "justify-content" "center"
-                        , Attr.style "z-index" "15"
-                        , Attr.style "pointer-events" "none"
-                        , Attr.style "background" "color-mix(in srgb, #000 35%, transparent)"
-                        ]
-                        [ div
-                            [ Attr.style "display" "flex"
-                            , Attr.style "flex-direction" "column"
-                            , Attr.style "align-items" "center"
-                            , Attr.style "gap" "6px"
-                            , Attr.style "padding" "20px 28px"
-                            , Attr.style "max-width" "min(90vw, 26rem)"
-                            , Attr.style "border-radius" "12px"
-                            , Attr.style "background" "color-mix(in srgb, var(--color-brand) 92%, transparent)"
-                            , Attr.style "color" "var(--color-text-on-dark)"
-                            , Attr.style "text-align" "center"
-                            , Attr.style "box-shadow" "0 20px 25px -5px rgba(0, 0, 0, 0.4)"
-                            ]
-                            [ div
-                                [ Attr.style "font-size" "28px"
-                                , Attr.style "font-weight" "700"
-                                , Attr.style "font-variant-numeric" "tabular-nums"
-                                ]
-                                [ text title ]
-                            , div [ Attr.style "font-size" "14px", Attr.style "opacity" "0.85" ] [ text body ]
-                            ]
-                        ]
-            in
-            if model.reverseStatus == "full" then
-                case model.language of
-                    Fi ->
-                        card "Kisa on täynnä" "Kaikki paikat on jo varattu."
-
-                    En ->
-                        card "The competition is full" "Every seat is already taken."
-
-            else if model.nowMillis == 0 then
-                text ""
-
-            else
-                case phase of
-                    BuildGame.Waiting ms ->
-                        case model.language of
-                            Fi ->
-                                card (BuildGame.formatCountdown ms)
-                                    ("Rakentaminen alkaa pian. Saat rakentaa " ++ String.fromInt settings.buildMinutes ++ " minuuttia.")
-
-                            En ->
-                                card (BuildGame.formatCountdown ms)
-                                    ("Building starts soon. You will have " ++ String.fromInt settings.buildMinutes ++ " minutes.")
-
-                    BuildGame.Building _ ->
-                        text ""
-
-                    BuildGame.Finished ->
-                        case model.language of
-                            Fi ->
-                                card "Aika loppui!" "Mallisi on lähetetty kisan vetäjälle."
-
-                            En ->
-                                card "Time's up!" "Your build has been sent to the host."
-
-        _ ->
-            text ""
 
 
 {-| The Tidy up pill: shown only when the build has problems and no preview is
@@ -7168,27 +6885,7 @@ hasBlockingModal model =
 
 isReadOnlyBoard : Model -> Bool
 isReadOnlyBoard model =
-    model.viewerRoom /= Nothing || model.reverseHostRoom /= Nothing || gameLocked model
-
-
-{-| A game participant may not build: before the start, after the end, or when
-the room turned them away as full.
--}
-gameLocked : Model -> Bool
-gameLocked model =
-    case ( model.reverseParticipantRoom, model.game ) of
-        ( Just _, Just settings ) ->
-            model.reverseStatus == "full" || not (BuildGame.isBuilding (gameNow model) settings)
-
-        _ ->
-            False
-
-
-{-| The game clock: this device's time, corrected by the host's when known.
--}
-gameNow : Model -> Int
-gameNow model =
-    model.nowMillis + model.gameClockOffset
+    model.viewerRoom /= Nothing || model.reverseHostRoom /= Nothing
 
 
 tickGamepad : Float -> Model -> ( Model, Cmd Msg )

@@ -5,6 +5,7 @@ import { initSnapshots, copyWebglCanvasTo2d } from './vendor/brick-studio/packag
 import { initThumbnails } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/thumbnail-pipeline.js'
 import { encodeHash, toUint8Array } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/url-hash-codec.js'
 import { Broadcaster, Viewer } from './share.js'
+import { CompetitionClient, createCompetition, hostKeyKey, PLAYER_NAME_KEY } from './competition.js'
 import { installBufferCache } from './webgl-buffer-cache.js'
 import { initCrashGuard } from './crash-guard.js'
 import { initWebglRecovery } from './webgl-recovery.js'
@@ -116,26 +117,50 @@ const watchMatch = initialHash.match(/^#\/(?:watch|live)\/([A-Za-z0-9]{4,16})/i)
 const isViewer = Boolean(watchMatch)
 const viewerRoomId = watchMatch ? watchMatch[1].toUpperCase() : null
 
-// Participant links: #/play/ROOM/b/PAYLOAD, or a timed game's
-// #/game/ROOM/MAX.START.MINUTES/b/PAYLOAD (see src/BuildGame.elm).
-const reverseParticipantMatch =
-  initialHash.match(/^#\/(play)\/([A-Za-z0-9]{4,16})\/b\/(.+)/i) ||
-  initialHash.match(/^#\/(game)\/([A-Za-z0-9]{4,16})\/(\d+\.\d+\.\d+)\/b\/(.+)/i)
+const reverseParticipantMatch = initialHash.match(/^#\/play\/([A-Za-z0-9]{4,16})\/b\/(.+)/i)
 const isReverseParticipant = Boolean(reverseParticipantMatch)
-const reverseRoomId = reverseParticipantMatch ? reverseParticipantMatch[2].toUpperCase() : null
-const reverseRoutePrefix = reverseParticipantMatch
-  ? reverseParticipantMatch[1].toLowerCase() === 'game'
-    ? `#/game/${reverseRoomId}/${reverseParticipantMatch[3]}`
-    : `#/play/${reverseRoomId}`
-  : null
+const reverseRoomId = reverseParticipantMatch ? reverseParticipantMatch[1].toUpperCase() : null
+const modelHash = reverseParticipantMatch ? `#b/${reverseParticipantMatch[2]}` : null
 
-// Host grid: #/grid/ROOM, or a game's #/grid/ROOM/MAX.START.MINUTES.
-const gridMatch = initialHash.match(/^#\/grid\/([A-Za-z0-9]{4,16})(?:\/(\d+)\.(\d+)\.(\d+))?/i)
+const gridMatch = initialHash.match(/^#\/grid\/([A-Za-z0-9]{4,16})/i)
 const isReverseHost = Boolean(gridMatch)
 const reverseHostRoomId = gridMatch ? gridMatch[1].toUpperCase() : null
-const gameMaxParticipants = gridMatch && gridMatch[2] ? Number(gridMatch[2]) : 0
 
 const signalingUrl = import.meta.env.VITE_SIGNALING_URL || 'https://broadcast-signaling.palikkaharrastajat.workers.dev'
+
+// Competitions (docs/plans/competition-mode.md §2): #/game/ROOM (participant,
+// any trailing /b/... is ignored: the board comes from the server),
+// #/game/ROOM/watch (spectator) and #/game/ROOM/host/KEY (host: the key is
+// stored, then the address becomes the spectator link).
+const competitionMatch = initialHash.match(
+  /^#\/game\/([A-Za-z0-9]{4,16})(?:\/(watch|host)(?:\/([A-Za-z0-9_-]{22,64}))?)?(?:\/.*)?$/,
+)
+const competitionRoomId = competitionMatch ? competitionMatch[1].toUpperCase() : null
+const competitionRole = competitionMatch ? (competitionMatch[2] ? 'spectator' : 'participant') : null
+
+function readStored(key) {
+  try {
+    return window.localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+if (competitionMatch && competitionMatch[2] === 'host' && competitionMatch[3]) {
+  try {
+    window.localStorage.setItem(hostKeyKey(competitionRoomId), competitionMatch[3])
+  } catch {
+    // Storage unavailable: host actions work for this page only.
+  }
+  window.history.replaceState(null, '', `#/game/${competitionRoomId}/watch`)
+  initialHash = `#/game/${competitionRoomId}/watch`
+}
+const competitionHostKey =
+  competitionMatch && competitionMatch[2] === 'host' && competitionMatch[3]
+    ? competitionMatch[3]
+    : competitionRoomId
+      ? readStored(hostKeyKey(competitionRoomId))
+      : null
 
 const runtime = initBricksRuntime({
   elm: Elm.Main,
@@ -152,9 +177,11 @@ const runtime = initBricksRuntime({
     language: readLanguage(),
     testApiEnabled,
     baseUrl: window.location.origin + window.location.pathname,
+    playerName: readStored(PLAYER_NAME_KEY),
+    competition: competitionRoomId ? { roomId: competitionRoomId, role: competitionRole } : null,
   },
   initialHash,
-  syncUrlHash: !isViewer && !isReverseParticipant && !isReverseHost,
+  syncUrlHash: !isViewer && !isReverseParticipant && !isReverseHost && !competitionRoomId,
   useWindowResize: true,
   dragDropTarget: window,
   suppressGestureTarget: window,
@@ -320,11 +347,6 @@ if (isViewer && viewerRoomId) {
     {
       onStatus: (s) => runtime.app?.ports?.reverseStatusChanged?.send(s),
       onError: (err) => runtime.app?.ports?.liveError?.send(err),
-      onControl: (msg) => {
-        if (msg?.type === 'game' && Number.isFinite(msg.now)) {
-          runtime.app?.ports?.gameClockOffset?.send(Math.round(msg.now - Date.now()))
-        }
-      },
     }
   )
   viewer.start().catch((err) => {
@@ -400,7 +422,7 @@ if (isViewer && viewerRoomId) {
         hashFrame = null
         const uint8 = toUint8Array(payload)
         const b64 = encodeHash(uint8).replace(/^#b\//, '')
-        window.history.replaceState(null, '', `${reverseRoutePrefix}/b/${b64}`)
+        window.history.replaceState(null, '', `#/play/${reverseRoomId}/b/${b64}`)
       }, 16)
     })
   }
@@ -410,8 +432,6 @@ if (isViewer && viewerRoomId) {
     signalingUrl,
     {
       roomId: reverseHostRoomId,
-      maxViewers: gameMaxParticipants,
-      welcome: gameMaxParticipants > 0 ? () => ({ type: 'game', now: Date.now() }) : null,
       onParticipantMessage: (viewerId, msg) => {
         runtime.app?.ports?.reverseParticipantUpdated?.send({
           id: viewerId,
@@ -438,6 +458,85 @@ if (isViewer && viewerRoomId) {
     }
   })
 }
+
+// Competition: the board's picture for spectators, 256 px webp (§6.1).
+function captureThumb() {
+  const canvas = document.querySelector('canvas')
+  if (!canvas) return null
+  try {
+    const srcW = canvas.width || canvas.clientWidth || 320
+    const srcH = canvas.height || canvas.clientHeight || 240
+    const scale = Math.min(1, 256 / Math.max(srcW, srcH))
+    const offscreen = document.createElement('canvas')
+    offscreen.width = Math.max(1, Math.round(srcW * scale))
+    offscreen.height = Math.max(1, Math.round(srcH * scale))
+    const ctx = offscreen.getContext('2d')
+    if (!ctx) return null
+    copyWebglCanvasTo2d(canvas, ctx, offscreen.width, offscreen.height, false)
+    for (const quality of [0.5, 0.35]) {
+      const url = offscreen.toDataURL('image/webp', quality)
+      if (url.length <= 60000) return url
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+const sendCompetitionEvent = (event) => runtime.app?.ports?.competitionEvent?.send(event)
+let competition = null
+if (competitionRoomId) {
+  competition = new CompetitionClient({
+    signalingUrl,
+    roomId: competitionRoomId,
+    role: competitionRole,
+    hostKey: competitionRole === 'spectator' ? competitionHostKey : null,
+    captureThumb,
+    onEvent: sendCompetitionEvent,
+  })
+  competition.start()
+}
+
+runtime.app?.ports?.competitionCommand?.subscribe((command) => {
+  switch (command?.cmd) {
+    case 'create':
+      createCompetition(signalingUrl, {
+        settings: command.settings,
+        starterBytes: command.starter,
+        totp: command.totp || undefined,
+      })
+        .then((result) => sendCompetitionEvent({ type: 'created', roomId: result.roomId, hostKey: result.hostKey }))
+        .catch((err) => sendCompetitionEvent({ type: 'createFailed', error: err?.code || 'network' }))
+      break
+    case 'model':
+      competition?.pushModel(command.bytes, { final: Boolean(command.final) })
+      break
+    case 'setName':
+      competition?.setName(command.name)
+      break
+    case 'rename':
+      competition?.rename(command.name)
+      break
+    case 'kick':
+      competition?.kick(command.seat)
+      break
+    case 'startNow':
+      competition?.startNow()
+      break
+    case 'endNow':
+      competition?.endNow()
+      break
+    case 'fullscreen':
+      try {
+        if (command.on && !document.fullscreenElement) document.documentElement.requestFullscreen?.()?.catch?.(() => {})
+        if (!command.on && document.fullscreenElement) document.exitFullscreen?.()?.catch?.(() => {})
+      } catch {
+        // Fullscreen refused: presentation mode still fills the window.
+      }
+      break
+    default:
+  }
+})
 
 initSnapshots(runtime.app?.ports)
 

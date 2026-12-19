@@ -232,13 +232,6 @@ export class Broadcaster {
     this.onWarning = opts.onWarning || opts.onError || (() => {})
     this.onParticipantMessage = opts.onParticipantMessage || (() => {})
     this.onParticipantLeave = opts.onParticipantLeave || (() => {})
-    // Seat limit for a game room: 0 means unlimited. Extra viewers are told the
-    // room is full (`room_full`) and dropped, and are never reported upward.
-    this.maxViewers = Number.isInteger(opts.maxViewers) && opts.maxViewers > 0 ? opts.maxViewers : 0
-    // Optional control message sent to each accepted viewer when its channel
-    // opens (a game sends its clock here), built fresh per viewer.
-    this.welcome = typeof opts.welcome === 'function' ? opts.welcome : null
-    this.rejected = new Set()
     this.WebSocketClass = opts.WebSocket || (typeof globalThis !== 'undefined' ? globalThis.WebSocket : undefined)
     this.RTCPeerConnectionClass = opts.RTCPeerConnection || (typeof globalThis !== 'undefined' ? globalThis.RTCPeerConnection : undefined)
 
@@ -463,20 +456,10 @@ export class Broadcaster {
     }
   }
 
-  acceptedCount() {
-    let count = 0
-    for (const id of this.pcs.keys()) {
-      if (!this.rejected.has(id)) count++
-    }
-    return count
-  }
-
   handleViewerLeave(viewerId) {
     if (this.stopped) return
     if (!this.pcs.has(viewerId) && !this.dcs.has(viewerId)) return
-    const wasRejected = this.rejected.has(viewerId)
     this.dropViewer(viewerId)
-    if (wasRejected) return
     try {
       this.onParticipantLeave(viewerId)
     } catch {
@@ -491,9 +474,6 @@ export class Broadcaster {
       this.onError('RTCPeerConnection is not available')
       return
     }
-    const rejected = this.maxViewers > 0 && this.acceptedCount() >= this.maxViewers
-    if (rejected) this.rejected.add(viewerId)
-
     const pc = new PeerConn(this.iceConfig)
     this.pcs.set(viewerId, pc)
 
@@ -504,7 +484,6 @@ export class Broadcaster {
     this.reassemblers.set(viewerId, reassembler)
 
     dc.addEventListener('message', (e) => {
-      if (rejected) return
       try {
         const msg = typeof e.data === 'string' ? JSON.parse(e.data) : e.data
         if (!msg || typeof msg !== 'object') return
@@ -534,26 +513,6 @@ export class Broadcaster {
     })
 
     dc.addEventListener('open', () => {
-      if (rejected) {
-        try {
-          dc.send(JSON.stringify({ type: 'room_full' }))
-        } catch {
-          // ignore send error
-        }
-        // Give the notice a moment to arrive before closing the connection.
-        setTimeout(() => {
-          if (this.dcs.get(viewerId) === dc) this.handleViewerLeave(viewerId)
-        }, 1000)
-        return
-      }
-      if (this.welcome) {
-        try {
-          const welcome = this.welcome()
-          if (welcome && typeof welcome === 'object') dc.send(JSON.stringify(welcome))
-        } catch {
-          // ignore send error
-        }
-      }
       if (this.latestBytes !== undefined && this.latestBytes !== null) {
         this.sendSnapshot(dc, this.latestBytes)
       }
@@ -608,7 +567,6 @@ export class Broadcaster {
 
   dropViewer(viewerId) {
     this.pendingCandidates.delete(viewerId)
-    this.rejected.delete(viewerId)
     const reassembler = this.reassemblers.get(viewerId)
     if (reassembler) {
       reassembler.clear()
@@ -669,9 +627,6 @@ export class Viewer {
     this.roomId = opts.roomId || ''
     this.onSnapshot = opts.onSnapshot || (() => {})
     this.onAnimation = opts.onAnimation || (() => {})
-    // Control messages from the broadcaster other than model data, e.g. a
-    // game's `{ type: 'game', now }` clock.
-    this.onControl = opts.onControl || (() => {})
     this.onStatus = opts.onStatus || (() => {})
     this.onError = opts.onError || (() => {})
     this.WebSocketClass = opts.WebSocket || (typeof globalThis !== 'undefined' ? globalThis.WebSocket : undefined)
@@ -795,12 +750,6 @@ export class Viewer {
               if (typeof msg.playing === 'boolean') {
                 this.onAnimation(msg.playing)
               }
-            } else if (msg.type === 'room_full') {
-              // Turned away by a full game room: stop, without reconnecting.
-              this.teardown()
-              this.onStatus('full')
-            } else if (msg.type === 'game') {
-              this.onControl(msg)
             } else if (msg.type === 'chunk') {
               const full = this.reassembler.addChunk(msg)
               if (full !== null) {

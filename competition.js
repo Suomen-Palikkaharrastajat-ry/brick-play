@@ -1,0 +1,560 @@
+// Competition ("Kisa") client: a plain WebSocket to the notes/signaling
+// CompetitionRoom Durable Object (docs/plans/competition-mode.md §3), plus the
+// `POST /competition/create` call. The server is authoritative for seats, the
+// clock, the starter kit and the accepted builds; this module only keeps one
+// socket alive, joins or spectates, and paces what a participant sends.
+//
+// Everything the browser provides (WebSocket, timers, clock, storage, crypto,
+// fetch) is injectable so tests/competition.test.mjs can drive it with fakes.
+
+export const PLAYER_NAME_KEY = 'brickplay.playerName'
+export const tokenKey = (roomId) => `brickplay.game.${roomId}.token`
+export const hostKeyKey = (roomId) => `brickplay.game.${roomId}.host`
+
+export const MODEL_INTERVAL_MS = 3000
+export const THUMB_INTERVAL_MS = 15000
+export const FIRST_THUMB_DELAY_MS = 1500
+export const PING_INTERVAL_MS = 25000
+export const RECONNECT_MIN_MS = 1000
+export const RECONNECT_MAX_MS = 15000
+export const RATE_LIMIT_BACKOFF_MS = 10000
+export const MAX_THUMB_CHARS = 60000
+export const MAX_MODEL_CHARS = 40000
+
+const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+
+// Close codes after which reconnecting would be wrong: replaced by another
+// tab of the same seat, kicked, unknown room, too many spectators, purged.
+const FINAL_CLOSE_CODES = new Map([
+  [4001, 'replaced'],
+  [4003, 'kicked'],
+  [4004, 'not_found'],
+  [4008, 'full_spectators'],
+  [1001, 'purged'],
+])
+
+/** Standard padded base64 of a byte array (Array, Uint8Array). */
+export function bytesToBase64(bytes) {
+  let out = ''
+  const n = bytes.length
+  for (let i = 0; i < n; i += 3) {
+    const a = bytes[i] & 0xff
+    const b = i + 1 < n ? bytes[i + 1] & 0xff : 0
+    const c = i + 2 < n ? bytes[i + 2] & 0xff : 0
+    const triple = (a << 16) | (b << 8) | c
+    out += B64[(triple >> 18) & 63] + B64[(triple >> 12) & 63]
+    out += i + 1 < n ? B64[(triple >> 6) & 63] : '='
+    out += i + 2 < n ? B64[triple & 63] : '='
+  }
+  return out
+}
+
+/** Bytes of standard (or URL-safe) base64, as a plain number array; [] when invalid. */
+export function base64ToBytes(b64) {
+  if (typeof b64 !== 'string') return []
+  const clean = b64.replace(/-/g, '+').replace(/_/g, '/').replace(/=+$/, '')
+  if (!/^[A-Za-z0-9+/]*$/.test(clean) || clean.length % 4 === 1) return []
+  const out = []
+  let buffer = 0
+  let bits = 0
+  for (const ch of clean) {
+    buffer = (buffer << 6) | B64.indexOf(ch)
+    bits += 6
+    if (bits >= 8) {
+      bits -= 8
+      out.push((buffer >> bits) & 0xff)
+    }
+  }
+  return out
+}
+
+function randomBytes(cryptoObj, n) {
+  const bytes = new Uint8Array(n)
+  cryptoObj.getRandomValues(bytes)
+  return bytes
+}
+
+/** A 32-character base64url random token (24 random bytes). */
+export function randomToken(cryptoObj = globalThis.crypto) {
+  return bytesToBase64(randomBytes(cryptoObj, 24)).replace(/\+/g, '-').replace(/\//g, '_')
+}
+
+/** A 7-character room id from the unambiguous alphabet. */
+export function randomRoomId(cryptoObj = globalThis.crypto) {
+  return Array.from(randomBytes(cryptoObj, 7), (b) => ROOM_ALPHABET[b % ROOM_ALPHABET.length]).join('')
+}
+
+/** The competition WebSocket URL for a signaling base URL. */
+export function competitionSocketUrl(signalingUrl, roomId) {
+  const base = String(signalingUrl).replace(/\/+$/, '').replace(/^http/i, 'ws')
+  return `${base}/competition/${encodeURIComponent(roomId)}`
+}
+
+function storageGet(storage, key) {
+  try {
+    return storage?.getItem(key) ?? null
+  } catch {
+    return null
+  }
+}
+
+function storageSet(storage, key, value) {
+  try {
+    storage?.setItem(key, value)
+  } catch {
+    // Storage unavailable (private window): the seat lasts for this page only.
+  }
+}
+
+function storageRemove(storage, key) {
+  try {
+    storage?.removeItem(key)
+  } catch {
+    // ignore
+  }
+}
+
+/** A server message as the Elm side wants it: payload base64 → byte arrays. */
+export function toEvent(msg) {
+  const event = { ...msg }
+  if (typeof event.starter === 'string') {
+    event.starterBytes = base64ToBytes(event.starter)
+    delete event.starter
+  }
+  if (typeof event.model === 'string') {
+    event.bytes = base64ToBytes(event.model)
+    delete event.model
+  }
+  return event
+}
+
+export class CompetitionClient {
+  constructor(opts) {
+    this.signalingUrl = opts.signalingUrl
+    this.roomId = String(opts.roomId || '').toUpperCase()
+    this.role = opts.role === 'participant' ? 'participant' : 'spectator'
+    this.hostKey = opts.hostKey || null
+    this.captureThumb = opts.captureThumb || (() => null)
+    this.onEvent = opts.onEvent || (() => {})
+    this.WebSocketClass = opts.WebSocket || globalThis.WebSocket
+    this.setTimeout = opts.setTimeout || ((fn, ms) => globalThis.setTimeout(fn, ms))
+    this.clearTimeout = opts.clearTimeout || ((id) => globalThis.clearTimeout(id))
+    this.setInterval = opts.setInterval || ((fn, ms) => globalThis.setInterval(fn, ms))
+    this.clearInterval = opts.clearInterval || ((id) => globalThis.clearInterval(id))
+    this.now = opts.now || (() => Date.now())
+    this.random = opts.random || Math.random
+    this.storage = opts.storage === undefined ? globalThis.localStorage : opts.storage
+    this.crypto = opts.crypto || globalThis.crypto
+
+    this.ws = null
+    this.stopped = false
+    this.backoff = RECONNECT_MIN_MS
+    this.reconnectTimer = null
+    this.pingTimer = null
+
+    // Participant state
+    this.joined = false
+    this.stopJoining = false
+    this.ended = false
+    this.latest = null // newest model base64 not yet sent
+    this.lastSentModel = null
+    this.lastModelAt = -Infinity
+    this.modelTimer = null
+    this.lastFrameType = null
+    this.modelChangedSinceThumb = false
+    this.lastThumbAt = -Infinity
+    this.thumbTimer = null
+    this.sentAnyModel = false
+  }
+
+  emit(event) {
+    try {
+      this.onEvent(event)
+    } catch (err) {
+      console.error('[competition] event handler failed', err)
+    }
+  }
+
+  status(state) {
+    this.emit({ type: 'status', state })
+  }
+
+  get token() {
+    const key = tokenKey(this.roomId)
+    let token = storageGet(this.storage, key)
+    if (!token) {
+      token = this.memoryToken || randomToken(this.crypto)
+      this.memoryToken = token
+      storageSet(this.storage, key, token)
+    }
+    return token
+  }
+
+  start() {
+    this.stopped = false
+    this.connect()
+  }
+
+  stop() {
+    this.stopped = true
+    this.clearTimers()
+    if (this.ws) {
+      try {
+        this.ws.close(1000)
+      } catch {
+        // ignore
+      }
+      this.ws = null
+    }
+  }
+
+  clearTimers() {
+    for (const name of ['reconnectTimer', 'modelTimer', 'thumbTimer']) {
+      if (this[name] !== null) this.clearTimeout(this[name])
+      this[name] = null
+    }
+    if (this.pingTimer !== null) this.clearInterval(this.pingTimer)
+    this.pingTimer = null
+  }
+
+  connect() {
+    if (this.stopped) return
+    this.status(this.ws === null && this.backoff === RECONNECT_MIN_MS ? 'connecting' : 'reconnecting')
+    let ws
+    try {
+      ws = new this.WebSocketClass(competitionSocketUrl(this.signalingUrl, this.roomId))
+    } catch {
+      this.scheduleReconnect()
+      return
+    }
+    this.ws = ws
+    this.joined = false
+    ws.addEventListener('open', () => {
+      if (this.ws !== ws) return
+      this.status('open')
+      if (this.pingTimer !== null) this.clearInterval(this.pingTimer)
+      this.pingTimer = this.setInterval(() => this.sendRaw('ping'), PING_INTERVAL_MS)
+    })
+    ws.addEventListener('message', (e) => {
+      if (this.ws !== ws || typeof e.data !== 'string' || e.data === 'pong') return
+      let msg
+      try {
+        msg = JSON.parse(e.data)
+      } catch {
+        return
+      }
+      if (msg && typeof msg === 'object' && typeof msg.type === 'string') this.handle(msg)
+    })
+    ws.addEventListener('close', (e) => {
+      if (this.ws !== ws) return
+      this.ws = null
+      this.joined = false
+      if (this.pingTimer !== null) this.clearInterval(this.pingTimer)
+      this.pingTimer = null
+      const final = FINAL_CLOSE_CODES.get(e?.code)
+      if (final) {
+        this.stopped = true
+        this.clearTimers()
+        this.status(final)
+        return
+      }
+      if (e?.code === 4029) {
+        // Rate limited: wait at least 10 s (plus jitter) so a misbehaving
+        // client never hammers the room.
+        this.scheduleReconnect(RATE_LIMIT_BACKOFF_MS + Math.floor(this.random() * RATE_LIMIT_BACKOFF_MS))
+        return
+      }
+      this.scheduleReconnect()
+    })
+    ws.addEventListener('error', () => {
+      // A close event follows.
+    })
+  }
+
+  scheduleReconnect(delay) {
+    if (this.stopped) return
+    const wait = delay ?? this.backoff
+    this.backoff = Math.min(RECONNECT_MAX_MS, Math.max(this.backoff * 2, wait))
+    this.status('reconnecting')
+    if (this.reconnectTimer !== null) this.clearTimeout(this.reconnectTimer)
+    this.reconnectTimer = this.setTimeout(() => {
+      this.reconnectTimer = null
+      this.connect()
+    }, wait)
+  }
+
+  sendRaw(text) {
+    if (!this.ws || this.ws.readyState !== 1) return false
+    try {
+      this.ws.send(text)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  send(msg) {
+    const ok = this.sendRaw(JSON.stringify(msg))
+    if (ok) this.lastFrameType = msg.type
+    return ok
+  }
+
+  handle(msg) {
+    switch (msg.type) {
+      case 'welcome':
+        this.backoff = RECONNECT_MIN_MS
+        this.emit(toEvent(msg))
+        if (this.role === 'participant') {
+          this.sendJoin()
+        } else {
+          this.send({ type: 'spectate' })
+          if (this.hostKey) this.send({ type: 'host_auth', hostKey: this.hostKey })
+        }
+        return
+      case 'joined':
+        this.joined = true
+        if (typeof msg.name === 'string' && msg.name) storageSet(this.storage, PLAYER_NAME_KEY, msg.name)
+        this.emit(toEvent(msg))
+        if (this.latest !== null) this.flushModel()
+        return
+      case 'error':
+        this.handleError(msg)
+        this.emit(toEvent(msg))
+        return
+      default:
+        this.emit(toEvent(msg))
+    }
+  }
+
+  handleError(msg) {
+    switch (msg.code) {
+      case 'full':
+        this.stopJoining = true
+        return
+      case 'ended':
+        if (this.joined) {
+          this.ended = true
+          this.latest = null
+          if (this.modelTimer !== null) this.clearTimeout(this.modelTimer)
+          if (this.thumbTimer !== null) this.clearTimeout(this.thumbTimer)
+          this.modelTimer = null
+          this.thumbTimer = null
+        } else {
+          this.stopJoining = true
+        }
+        return
+      case 'kicked':
+        storageRemove(this.storage, tokenKey(this.roomId))
+        this.memoryToken = null
+        this.stopped = true
+        this.clearTimers()
+        return
+      case 'not_found':
+      case 'full_spectators':
+        this.stopped = true
+        this.clearTimers()
+        return
+      case 'throttled': {
+        const wait = Math.max(0, Number(msg.retryInMs) || MODEL_INTERVAL_MS)
+        if (this.lastFrameType === 'thumb') {
+          this.scheduleThumb(wait)
+        } else if (this.lastSentModel !== null) {
+          if (this.latest === null) this.latest = this.lastSentModel
+          this.lastSentModel = null
+          if (this.modelTimer !== null) this.clearTimeout(this.modelTimer)
+          this.modelTimer = this.setTimeout(() => {
+            this.modelTimer = null
+            this.flushModel()
+          }, wait)
+        }
+        return
+      }
+      case 'rejected_build':
+        // The server answers with `resync`; the board goes back to the last
+        // accepted build, so whatever was waiting is stale.
+        this.latest = null
+        this.lastSentModel = null
+        if (this.modelTimer !== null) this.clearTimeout(this.modelTimer)
+        if (this.thumbTimer !== null) this.clearTimeout(this.thumbTimer)
+        this.modelTimer = null
+        this.thumbTimer = null
+        this.modelChangedSinceThumb = false
+        return
+      default:
+    }
+  }
+
+  sendJoin() {
+    if (this.stopJoining) return
+    const msg = { type: 'join', token: this.token }
+    const name = storageGet(this.storage, PLAYER_NAME_KEY)
+    if (name) msg.name = name
+    this.send(msg)
+  }
+
+  /** The participant chose a name after `name_required`. */
+  setName(name) {
+    const clean = String(name || '').trim()
+    if (!clean) return
+    storageSet(this.storage, PLAYER_NAME_KEY, clean)
+    if (!this.joined) this.sendJoin()
+  }
+
+  rename(name) {
+    const clean = String(name || '').trim()
+    if (!clean) return
+    storageSet(this.storage, PLAYER_NAME_KEY, clean)
+    if (this.joined) this.send({ type: 'rename', name: clean })
+  }
+
+  kick(seat) {
+    this.send({ type: 'kick', seat })
+  }
+
+  startNow() {
+    this.send({ type: 'start_now' })
+  }
+
+  endNow() {
+    this.send({ type: 'end_now' })
+  }
+
+  /**
+   * A participant's board changed. Sends at most one model per 3 s: the first
+   * change at once, then the newest one when the interval is over. `final`
+   * (time is up) goes out at once, with a thumbnail.
+   */
+  pushModel(bytes, { final = false } = {}) {
+    if (this.ended || this.role !== 'participant') return
+    const b64 = bytesToBase64(bytes || [])
+    if (b64.length > MAX_MODEL_CHARS) return
+    this.latest = b64
+    if (final) {
+      if (this.modelTimer !== null) this.clearTimeout(this.modelTimer)
+      this.modelTimer = null
+      this.flushModel()
+      this.sendThumb()
+      return
+    }
+    if (this.modelTimer !== null) return
+    const wait = this.lastModelAt + MODEL_INTERVAL_MS - this.now()
+    if (wait <= 0) {
+      this.flushModel()
+    } else {
+      this.modelTimer = this.setTimeout(() => {
+        this.modelTimer = null
+        this.flushModel()
+      }, wait)
+    }
+  }
+
+  flushModel() {
+    if (this.latest === null || !this.joined || this.ended) return
+    const b64 = this.latest
+    if (b64 === this.lastSentModel) {
+      this.latest = null
+      return
+    }
+    if (!this.send({ type: 'model', b: b64 })) return
+    this.latest = null
+    this.lastSentModel = b64
+    this.lastModelAt = this.now()
+    this.modelChangedSinceThumb = true
+    this.scheduleThumb()
+  }
+
+  scheduleThumb(retryIn) {
+    if (this.thumbTimer !== null) {
+      if (retryIn === undefined) return
+      this.clearTimeout(this.thumbTimer)
+    }
+    const wait =
+      retryIn ??
+      (this.sentAnyModel
+        ? Math.max(FIRST_THUMB_DELAY_MS, this.lastThumbAt + THUMB_INTERVAL_MS - this.now())
+        : FIRST_THUMB_DELAY_MS)
+    this.sentAnyModel = true
+    this.thumbTimer = this.setTimeout(() => {
+      this.thumbTimer = null
+      this.sendThumb()
+    }, wait)
+  }
+
+  sendThumb() {
+    if (!this.joined || !this.modelChangedSinceThumb) return
+    let thumb = null
+    try {
+      thumb = this.captureThumb()
+    } catch {
+      thumb = null
+    }
+    const deliver = (t) => {
+      if (typeof t !== 'string' || !/^data:image\/(webp|jpeg);base64,/.test(t) || t.length > MAX_THUMB_CHARS) return
+      if (this.send({ type: 'thumb', t })) {
+        this.lastThumbAt = this.now()
+        this.modelChangedSinceThumb = false
+      }
+    }
+    if (thumb && typeof thumb.then === 'function') thumb.then(deliver, () => {})
+    else deliver(thumb)
+  }
+}
+
+/**
+ * Create a competition on the server: random room id and host key, POST, a
+ * fresh id on 409 (up to 3 retries). The host key is stored for the room so
+ * the spectator page authenticates as host. Throws an Error whose `code` is
+ * the server's error code (`rate_limited`, `quota_exceeded`,
+ * `totp_required`, `totp_invalid`, `bad_starter`, …) or
+ * `network` / `exists`.
+ */
+export async function createCompetition(signalingUrl, { settings, starterBytes, totp }, deps = {}) {
+  const fetchFn = deps.fetch || globalThis.fetch
+  const storage = deps.storage === undefined ? globalThis.localStorage : deps.storage
+  const cryptoObj = deps.crypto || globalThis.crypto
+  const now = deps.now || (() => Date.now())
+  // The organizer's one-time verification code (§14); never stored.
+  const code = typeof totp === 'string' && /^\d{6}$/.test(totp.trim()) ? totp.trim() : undefined
+  const url = `${String(signalingUrl).replace(/\/+$/, '')}/competition/create`
+  const starter = bytesToBase64(starterBytes || [])
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const roomId = randomRoomId(cryptoObj)
+    const hostKey = randomToken(cryptoObj)
+    const body = {
+      roomId,
+      hostKey,
+      settings: {
+        maxParticipants: settings.maxParticipants,
+        startAt: Math.max(Number(settings.startAt) || 0, now()),
+        buildMinutes: settings.buildMinutes,
+      },
+      starter,
+    }
+    if (code) body.totp = code
+    let res
+    try {
+      res = await fetchFn(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+    } catch {
+      throw Object.assign(new Error('network'), { code: 'network' })
+    }
+    let data = {}
+    try {
+      data = await res.json()
+    } catch {
+      data = {}
+    }
+    if (res.status === 201 || (res.ok && data.ok)) {
+      storageSet(storage, hostKeyKey(roomId), hostKey)
+      return { ...data, roomId, hostKey }
+    }
+    if (res.status === 409) continue
+    const errCode = typeof data.code === 'string' ? data.code : `http_${res.status}`
+    throw Object.assign(new Error(errCode), { code: errCode })
+  }
+  throw Object.assign(new Error('exists'), { code: 'exists' })
+}
