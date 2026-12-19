@@ -123,8 +123,16 @@ elm-review-fix: ## Run elm-review with auto-fix
 .PHONY: review-fix
 review-fix: elm-review-fix ## Alias for elm-review-fix
 
+.PHONY: check-fixtures
+check-fixtures: ## Fail when tests/CompetitionFixtures.elm is stale against tests/fixtures/competition-payloads.json
+	node scripts/gen-competition-fixtures.mjs --check
+
+.PHONY: fixtures
+fixtures: ## Regenerate tests/CompetitionFixtures.elm from tests/fixtures/competition-payloads.json
+	node scripts/gen-competition-fixtures.mjs
+
 .PHONY: check
-check: elm-check elm-review ## Validate Elm formatting and review rules
+check: check-fixtures elm-check elm-review ## Validate fixtures, Elm formatting and review rules
 
 .PHONY: format
 format: elm-format ## Auto-format source files
