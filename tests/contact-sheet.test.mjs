@@ -7,6 +7,8 @@ import {
   fitText,
   MAX_CARD_WIDTH,
   SHEET_WIDTH,
+  sheetAspect,
+  THUMB_ASPECT,
 } from '../contact-sheet.js'
 
 const overlaps = (a, b) => a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h
@@ -122,4 +124,44 @@ test('drawContactSheet survives an image loader that throws', async () => {
     }
   )
   assert.equal(ctx.calls.filter((c) => c[0] === 'drawImage').length, 0)
+})
+
+test('sheetAspect: the median thumbnail aspect, clamped; 4:3 without images', () => {
+  assert.equal(sheetAspect([]), THUMB_ASPECT)
+  assert.equal(sheetAspect([null, { width: 0, height: 0 }]), THUMB_ASPECT)
+  assert.equal(sheetAspect([{ width: 256, height: 160 }]), 1.6)
+  assert.equal(sheetAspect([{ width: 256, height: 160 }, { width: 256, height: 160 }, { width: 144, height: 256 }]), 1.6)
+  assert.equal(sheetAspect([{ width: 144, height: 256 }]), 1) // portrait phones: square frame
+  assert.equal(sheetAspect([{ width: 256, height: 64 }]), 2)
+})
+
+test('contactSheetLayout: the thumbnail frame follows the given aspect', () => {
+  const c = contactSheetLayout(1, SHEET_WIDTH, 1.6).cells[0]
+  assert.equal(c.thumb.h, Math.round(c.thumb.w / 1.6))
+  assert.equal(contactSheetLayout(1).cells[0].thumb.h, Math.round(MAX_CARD_WIDTH / THUMB_ASPECT))
+})
+
+test('drawContactSheet: the frame matches the thumbnails and bars use the image background', async () => {
+  const ctx = fakeCtx()
+  await drawContactSheet(
+    {
+      title: 'T',
+      entries: [
+        { label: 'A', detail: 'a', thumb: 'data:image/webp;base64,AA' },
+        { label: 'B', detail: 'b', thumb: 'data:image/webp;base64,BB' },
+        { label: 'C', detail: 'c', thumb: 'data:image/webp;base64,CC' },
+      ],
+    },
+    {
+      createCanvas: () => ({ getContext: () => ctx }),
+      loadImage: async (src) => (src.endsWith('BB') ? { width: 144, height: 256, src } : { width: 256, height: 160, src }),
+      sampleBackground: () => 'rgb(8, 19, 28)',
+    }
+  )
+  const layout = contactSheetLayout(3, SHEET_WIDTH, 1.6)
+  const draws = ctx.calls.filter((c) => c[0] === 'drawImage')
+  // Two of three are 16:10: the frame is 16:10 and they fill it exactly (no bars).
+  const t0 = layout.cells[0].thumb
+  assert.deepEqual(draws[0].slice(2), [t0.x, t0.y, t0.w, t0.h])
+  assert.ok(ctx.calls.some((c) => c[0] === 'set:fillStyle' && c[1] === 'rgb(8, 19, 28)'))
 })

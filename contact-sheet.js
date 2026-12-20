@@ -14,8 +14,24 @@ export const FOOTER_HEIGHT = 56
 export const LABEL_HEIGHT = 72
 export const MAX_COLUMNS = 6
 export const MAX_CARD_WIDTH = 640
-// Thumbnails are 4:3 (256 × 192 from the participant's canvas).
+// Thumbnails are the participant's canvas scaled to 256 px on the long side,
+// so their aspect follows the device. The frame uses the typical (median)
+// aspect of the sheet's thumbnails, 4:3 when there are none, within these bounds.
 export const THUMB_ASPECT = 4 / 3
+export const MIN_THUMB_ASPECT = 1
+export const MAX_THUMB_ASPECT = 2
+
+/** The thumbnail frame aspect for a sheet: the median of the images' aspects, clamped. */
+export function sheetAspect(images) {
+  const aspects = (Array.isArray(images) ? images : [])
+    .filter((img) => img && img.width > 0 && img.height > 0)
+    .map((img) => img.width / img.height)
+    .sort((a, b) => a - b)
+  if (aspects.length === 0) return THUMB_ASPECT
+  const mid = Math.floor(aspects.length / 2)
+  const median = aspects.length % 2 ? aspects[mid] : (aspects[mid - 1] + aspects[mid]) / 2
+  return Math.min(MAX_THUMB_ASPECT, Math.max(MIN_THUMB_ASPECT, median))
+}
 
 /** Columns for `n` cards: a square-ish grid, at most 6 wide. */
 export function contactSheetColumns(n) {
@@ -29,13 +45,14 @@ export function contactSheetColumns(n) {
  * area). Cards are at most 640 px wide and centred; the height grows with
  * the rows.
  */
-export function contactSheetLayout(n, width = SHEET_WIDTH) {
+export function contactSheetLayout(n, width = SHEET_WIDTH, aspect = THUMB_ASPECT) {
   const count = Math.max(0, Math.floor(Number(n) || 0))
   const cols = contactSheetColumns(count)
   const rows = Math.max(1, Math.ceil(count / cols))
   const inner = width - 2 * SHEET_MARGIN
   const cardW = Math.max(1, Math.min(MAX_CARD_WIDTH, Math.floor((inner - (cols - 1) * SHEET_GAP) / cols)))
-  const thumbH = Math.round(cardW / THUMB_ASPECT)
+  const a = Number.isFinite(aspect) && aspect > 0 ? aspect : THUMB_ASPECT
+  const thumbH = Math.round(cardW / a)
   const cardH = thumbH + LABEL_HEIGHT
   const gridW = cols * cardW + (cols - 1) * SHEET_GAP
   const left = Math.floor((width - gridW) / 2)
@@ -93,6 +110,24 @@ function loadImageDefault(src) {
   })
 }
 
+/**
+ * The colour of an image's top-left pixel (the participant's viewport
+ * background), so letterbox bars blend into the thumbnail; null if unreadable.
+ */
+function sampleBackgroundDefault(img) {
+  try {
+    const c = document.createElement('canvas')
+    c.width = 1
+    c.height = 1
+    const ctx = c.getContext('2d', { willReadFrequently: true })
+    ctx.drawImage(img, 0, 0, 1, 1, 0, 0, 1, 1)
+    const [r, g, b] = ctx.getImageData(0, 0, 1, 1).data
+    return `rgb(${r}, ${g}, ${b})`
+  } catch {
+    return null
+  }
+}
+
 function roundRect(ctx, x, y, w, h, r) {
   ctx.beginPath()
   ctx.moveTo(x + r, y)
@@ -124,9 +159,10 @@ export async function drawContactSheet(sheet, deps = {}) {
       return c
     })
   const loadImage = deps.loadImage || loadImageDefault
+  const sampleBackground = deps.sampleBackground || sampleBackgroundDefault
   const entries = Array.isArray(sheet?.entries) ? sheet.entries : []
-  const layout = contactSheetLayout(entries.length, deps.width || SHEET_WIDTH)
   const images = await Promise.all(entries.map((e) => Promise.resolve().then(() => loadImage(e?.thumb)).catch(() => null)))
+  const layout = contactSheetLayout(entries.length, deps.width || SHEET_WIDTH, sheetAspect(images))
   const canvas = createCanvas(layout.width, layout.height)
   const ctx = canvas.getContext('2d')
 
@@ -160,7 +196,14 @@ export async function drawContactSheet(sheet, deps = {}) {
       const scale = Math.min(t.w / img.width, t.h / img.height)
       const w = img.width * scale
       const hh = img.height * scale
-      ctx.fillStyle = '#e5e7eb'
+      // Letterbox bars (a thumbnail of another aspect) in the image's own background.
+      let bg = null
+      try {
+        bg = sampleBackground(img)
+      } catch {
+        bg = null
+      }
+      ctx.fillStyle = typeof bg === 'string' && bg ? bg : '#e5e7eb'
       ctx.fillRect(t.x, t.y, t.w, t.h)
       ctx.drawImage(img, t.x + (t.w - w) / 2, t.y + (t.h - hh) / 2, w, hh)
     } else {
