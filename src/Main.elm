@@ -8630,8 +8630,8 @@ viewCompetitionGrid model c =
 
                   else
                     text ""
-                , gridButton "copy-competition-link" "link" (t "Kopioi osallistujan linkki" "Copy participant link") (CopyText (Competition.participantUrl model.baseUrl c))
-                , gridButton "presentation-toggle" "maximize" (t "Esitystila" "Presentation") TogglePresentation
+                , gridButton "copy-competition-link" FeatherIcons.link (t "Kopioi osallistujan linkki" "Copy participant link") (CopyText (Competition.participantUrl model.baseUrl c))
+                , gridButton "presentation-toggle" FeatherIcons.maximize (t "Esitystila" "Presentation") TogglePresentation
                 ]
             , case c.status of
                 Competition.NotFound ->
@@ -8725,16 +8725,16 @@ competitionHostActions model c =
     in
     case Competition.phase model.nowMillis c of
         Just (BuildGame.Waiting _) ->
-            gridButton "start-now" "play" (t "Aloita nyt" "Start now") StartNow
+            gridButton "start-now" FeatherIcons.play (t "Aloita nyt" "Start now") StartNow
 
         Just (BuildGame.Building _) ->
-            gridButton "end-now" "square" (t "Lopeta nyt" "End now") EndNow
+            gridButton "end-now" FeatherIcons.square (t "Lopeta nyt" "End now") EndNow
 
         _ ->
             text ""
 
 
-gridButton : String -> String -> String -> Msg -> Html Msg
+gridButton : String -> FeatherIcons.Icon -> String -> Msg -> Html Msg
 gridButton testId icon label msg =
     button
         [ Attr.type_ "button"
@@ -8753,7 +8753,7 @@ gridButton testId icon label msg =
         , Attr.style "font-weight" "600"
         , Attr.style "cursor" "pointer"
         ]
-        [ Icon.feather icon, text label ]
+        [ icon |> FeatherIcons.withSize 16 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ], text label ]
 
 
 gridNotice : String -> String -> Html Msg
@@ -9039,7 +9039,7 @@ viewPresentation model c =
                 , Attr.style "min-height" "36px"
                 , Attr.style "cursor" "pointer"
                 ]
-                [ Icon.feather "minimize" ]
+                [ FeatherIcons.minimize |> FeatherIcons.withSize 18 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ] ]
             ]
         , if waiting then
             presentationLobby model c (height - headerPx) shortUrl url
