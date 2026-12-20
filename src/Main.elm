@@ -4649,11 +4649,25 @@ viewNormalBuilder model =
                 , Attr.style "z-index" "30"
                 , Attr.style "pointer-events" "none"
                 ]
-                [ if model.coarsePointer || isNarrow model then
-                    ShortcutHelp.viewTouchWithLanguage model.language { rows = helpRows model, onClose = ToggleHelp }
+                [ div
+                    [ Attr.attribute "data-testid" "help-backdrop"
+                    , Attr.attribute "aria-hidden" "true"
+                    , onClick ToggleHelp
+                    , Attr.style "position" "absolute"
+                    , Attr.style "inset" "0"
+                    , Attr.style "background" "color-mix(in srgb, var(--color-brand) 18%, transparent)"
+                    , Attr.style "pointer-events" "auto"
+                    ]
+                    []
+                , if model.coarsePointer || isNarrow model then
+                    ShortcutHelp.viewTouchWithSections model.language
+                        { rows = helpRows model, onClose = ToggleHelp }
+                        (privacyHelpSections model.language)
 
                   else
-                    ShortcutHelp.viewWithLanguage model.language { rows = helpRows model, onClose = ToggleHelp }
+                    ShortcutHelp.viewWithSections model.language
+                        { rows = helpRows model, onClose = ToggleHelp }
+                        (privacyHelpSections model.language)
                 ]
 
           else
@@ -7096,7 +7110,7 @@ helpRows model =
                       , ( "View (⧉)", "Monista valinta (vapaa) / kumoa" )
                       , ( "L3", "Vaihda siirtoaskelta (1 nuppi / ½ nuppi / hieno)" )
                       , ( "R3", "Ryhmälukko tai sovita näkymä" )
-                      , ( "LB / RB", "Vaihda palikkavälilehteä" )
+                      , ( "LB / RB", "Vaihda palikkavälilehteä (vapaa) / selaa telakkaa (sarja)" )
                       , ( "Menu (≡)", "Avaa tai sulje ohje" )
                       ]
                     )
@@ -7114,12 +7128,63 @@ helpRows model =
                       , ( "View (⧉)", "Duplicate selection (free) / undo" )
                       , ( "L3", "Cycle move step (1 stud / ½ stud / fine)" )
                       , ( "R3", "Toggle group lock or fit view" )
-                      , ( "LB / RB", "Switch catalog tab" )
+                      , ( "LB / RB", "Switch catalog tab (free) / browse dock (kit)" )
                       , ( "Menu (≡)", "Toggle help" )
                       ]
                     )
     in
     baseRows ++ [ gamepadSection ]
+
+
+{-| Privacy and Cloudflare data-retention notice for every Brick Play mode,
+appended to the shortcut / touch help dialog.
+-}
+privacyHelpSections : Language -> List (Html Msg)
+privacyHelpSections lang =
+    let
+        entry label body =
+            li
+                [ Attr.style "margin-bottom" "6px" ]
+                [ strong [] [ text (label ++ ": ") ]
+                , text body
+                ]
+    in
+    case lang of
+        Fi ->
+            [ ShortcutHelp.section "Tietosuoja"
+                [ ul
+                    [ Attr.style "margin" "0"
+                    , Attr.style "padding-left" "18px"
+                    ]
+                    [ entry "Oma rakentaminen"
+                        "Rakennelmat pysyvät omalla laitteellasi. Selaimen tallennustilassa säilytetään vain asetuksia (kieli, vinkkitila, kaatumissuoja ja paikallinen osakuvien välimuisti); mitään ei lähetetä palvelimelle."
+                    , entry "Jakolinkit (#b/...)"
+                        "Koko rakennelma tai sarja pakataan osoitteen #-osaan, jota selain ei lähetä palvelimelle."
+                    , entry "Live-rakentaminen ja Rinnakkaisleikki"
+                        "Rakennelmat, pikkukuvat, animaation tila ja osallistujien nimet kulkevat suoraan laitteiden välillä salattuna WebRTC-yhteytenä. Cloudflaren välityspalvelin välittää vain yhteyden muodostuksen (ja tarvittaessa salatun TURN-välityksen); mitään ei tallenneta levylle, ja huoneen tila tyhjenee heti yhteyksien sulkeuduttua (tai 15 min kuluttua ilman isäntää)."
+                    , entry "Kisa"
+                        "Rakennelmat, pikkukuvat, valittu näyttönimi ja järjestäjän tunnus tallennetaan Cloudflaren Durable Object -tietokantaan kisan ajaksi. Osallistujien nimet ovat oletuksena piilossa katsojilta (vain järjestäjä näkee ne ennen paljastamista). Kaikki huoneen tiedot poistetaan automaattisesti 7 päivän kuluttua kisan päättymisestä (tai 2 tunnin kuluttua, jos kukaan ei liity). IP-osoitettasi käytetään vain muistissa väärinkäytösten rajoittamiseen (enintään 1 tunti epäonnistuneille järjestäjäkoodeille), eikä sitä koskaan kirjoiteta tietokantaan."
+                    ]
+                ]
+            ]
+
+        En ->
+            [ ShortcutHelp.section "Privacy"
+                [ ul
+                    [ Attr.style "margin" "0"
+                    , Attr.style "padding-left" "18px"
+                    ]
+                    [ entry "Local building"
+                        "Builds stay on your device. Browser storage only keeps preferences (language, hint state, crash guard, and local part thumbnail cache); nothing is sent to a server."
+                    , entry "Share links (#b/...)"
+                        "The entire build or kit is packed into the URL # fragment, which browsers do not send to a server."
+                    , entry "Live crafting & Side-by-side play"
+                        "Builds, thumbnails, animation state, and participant names travel directly between devices over encrypted WebRTC. Our Cloudflare signaling server only relays connection setup (and encrypted TURN relay if needed); nothing is stored on disk, and room state clears immediately when connections close (or after 15 min without a host)."
+                    , entry "Competition"
+                        "Builds, thumbnails, chosen display name, and organizer label are stored in a Cloudflare Durable Object database during the competition. Participant names are hidden from spectators by default (only the host sees them until revealed). All room data is automatically deleted 7 days after the competition ends (or after 2 hours if nobody joins). Your IP address is used only in memory for abuse rate limiting (up to 1 hour for failed organizer codes) and is never written to the database."
+                    ]
+                ]
+            ]
 
 
 {-| Play or pause the machine. Highlighted while it runs, like the old
