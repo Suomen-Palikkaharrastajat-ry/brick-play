@@ -46,7 +46,7 @@ with sync_playwright() as p:
 
     # ---- host creates
     hc, host = ctx("host")
-    host.goto(BASE + HASH); host.wait_for_timeout(4000)
+    host.goto(BASE + HASH); host.wait_for_timeout(8000)
     host.get_by_role("button", name=re.compile("Jaa|Share")).first.click()
     host.wait_for_selector('[data-testid="share-kind-game"]'); host.click('[data-testid="share-kind-game"]')
     host.wait_for_selector('[data-testid="game-settings"]')
@@ -187,6 +187,8 @@ with sync_playwright() as p:
     spec.screenshot(path=OUT+"13-spotlight-pinned.png")
     host.set_viewport_size({"width": 390, "height": 844}); host.wait_for_timeout(700)
     check("host remote is a bottom sheet on a phone", host.evaluate("getComputedStyle(document.querySelector('[data-testid=stage-remote]')).position") == "fixed")
+    hh = host.evaluate("document.querySelector('[data-testid=competition-grid] header').getBoundingClientRect().height")
+    check("phone: compact host header (<= 2 rows, secondary actions in the more menu)", hh <= 110 and host.locator('header [data-testid="export-mpd"]').count() == 0 and host.locator('header [data-testid="competition-more-toggle"]').count() == 1 and host.locator('header [data-testid="stage-remote-toggle"]').count() == 1, hh)
     host.screenshot(path=OUT+"12-host-remote-phone.png")
     # names on: everyone gets the names
     host.click('[data-testid="names-toggle"]'); proj.wait_for_timeout(2000)
