@@ -95,6 +95,12 @@ with sync_playwright() as p:
     # clicking dock while waiting does nothing
     before = len([f for f in p1.evaluate("window.__frames")])
     sent = p1.evaluate("0")
+    # a model before the start (devtools) gets not_started with its seq, not silence
+    early = pl["set-base"]["b64"]
+    p1.evaluate("b => window.__ws.send(JSON.stringify({type:'model', seq: 9999, b}))", early)
+    p1.wait_for_timeout(1500)
+    ns = [json.loads(f) for f in p1.evaluate("window.__frames") if '"not_started"' in f]
+    check("model before start -> not_started with seq", any(m.get("seq") == 9999 and m.get("frame") == "model" and m.get("retryInMs", 0) > 0 for m in ns), ns)
     host.click('[data-testid="start-now"]'); host.wait_for_timeout(2500)
     check("start_now -> end-now button", host.locator('[data-testid="end-now"]').count() == 1)
     # place parts
@@ -107,6 +113,9 @@ with sync_playwright() as p:
     for pg,n in ((p1,"p1"),(p2,"p2")):
         L(n, "save-state", pg.get_attribute('[data-testid="save-state"]', "data-saved") if pg.locator('[data-testid="save-state"]').count() else None, "errors", errs(pg))
     check("p1 saved after accepted", p1.get_attribute('[data-testid="save-state"]', "data-saved") == "true")
+    sent_models = [x for x in p1.evaluate("window.__sent") if '"type":"model","seq":' in x]
+    acks = [json.loads(f) for f in p1.evaluate("window.__frames") if '"type":"accepted"' in f]
+    check("models carry seq and every accepted echoes one", len(sent_models) >= 1 and len(acks) >= 1 and all(isinstance(a.get("seq"), int) for a in acks), (len(sent_models), [a.get("seq") for a in acks]))
     p1.screenshot(path=OUT+"04-participant-building.png")
 
     # ---- late spectator
@@ -175,6 +184,8 @@ with sync_playwright() as p:
     spec.screenshot(path=OUT+"09-spectator-after-end-reload.png")
     spec.click('[data-testid="presentation-toggle"]'); spec.wait_for_timeout(1500)
     spec.screenshot(path=OUT+"10-presentation.png")
+    head = spec.inner_text('[data-testid="competition-presentation"] header')
+    check("presentation header says Aika loppui once", head.count("Aika loppui") == 1, repr(head))
     # inspect a card
     spec.click('[data-testid="presentation-toggle"]') if spec.locator('[data-testid="presentation-toggle"]').count() else None
 
