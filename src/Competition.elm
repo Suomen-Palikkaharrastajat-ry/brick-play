@@ -6,6 +6,7 @@ module Competition exposing
     , extendMinutes, Extend(..), extendState, extendedBy
     , canExport, ExportEntry, exportEntries
     , applyNames, seatLabel, gridLabel, featured, isHost
+    , neutralLabels, displaySeats
     )
 
 {-| The client state of one competition ("Kisa", see `BuildGame` and
@@ -19,6 +20,7 @@ schedule and clock offset, the participant's seat, and the seats spectators see.
 @docs extendMinutes, Extend, extendState, extendedBy
 @docs canExport, ExportEntry, exportEntries
 @docs applyNames, seatLabel, gridLabel, featured, isHost
+@docs neutralLabels, displaySeats
 
 -}
 
@@ -94,6 +96,7 @@ type alias Competition =
     , spotlightShown : Maybe { seat : Int, modelAt : Maybe Int, at : Int }
     , spotlightFit : Bool
     , remoteOpen : Bool
+    , moreOpen : Bool
     }
 
 
@@ -124,6 +127,7 @@ init room role nameDraft =
     , spotlightShown = Nothing
     , spotlightFit = False
     , remoteOpen = False
+    , moreOpen = False
     }
 
 
@@ -333,6 +337,7 @@ canExport localNow competition =
 -}
 type alias ExportEntry =
     { seat : Int
+    , number : Int
     , label : String
     , bricks : Int
     , bytes : List Int
@@ -340,16 +345,36 @@ type alias ExportEntry =
     }
 
 
-{-| The seats with a build, in seat order, labelled as the names toggle says
-(the neutral label while names are hidden, also on the host's device).
+{-| The seats with a build, labelled as the names toggle says (the neutral
+label while names are hidden, also on the host's device). In seat order while
+names are shown; in display-number order, numbered by it, while hidden.
 -}
 exportEntries : Language -> Competition -> List ExportEntry
 exportEntries lang competition =
-    sortedSeats competition
-        |> List.filter (\s -> not (List.isEmpty s.bytes))
+    let
+        withBuilds =
+            sortedSeats competition
+                |> List.filter (\s -> not (List.isEmpty s.bytes))
+
+        -- While names are hidden the seat number would tell the join order:
+        -- number (and order) the builds by their display number instead,
+        -- when the server sent one for every build (so they stay unique).
+        byAnon =
+            not competition.namesShown && List.all (\s -> s.anon /= Nothing) withBuilds
+
+        numberOf s =
+            if byAnon then
+                Maybe.withDefault s.seat s.anon
+
+            else
+                s.seat
+    in
+    withBuilds
+        |> List.sortBy numberOf
         |> List.map
             (\s ->
                 { seat = s.seat
+                , number = numberOf s
                 , label = seatLabel lang competition s
                 , bricks = s.bricks
                 , bytes = s.bytes
@@ -430,6 +455,28 @@ gridLabel lang competition seat =
 
                 _ ->
                     CompetitionStage.anonLabel lang seat
+
+
+{-| Whether this browser shows the neutral "Build N" labels: names are hidden,
+and this is not the host's own working grid (the host's presentation is
+neutral too).
+-}
+neutralLabels : Competition -> Bool
+neutralLabels competition =
+    not competition.namesShown && not (competition.role == Host && not competition.presentation)
+
+
+{-| The seats in the order a grid shows them: by seat while names are visible,
+by display number while the labels are neutral (the seat number follows the
+join order, which could tell who is behind a "Build N").
+-}
+displaySeats : Competition -> List SeatView
+displaySeats competition =
+    if neutralLabels competition then
+        List.sortBy (\s -> ( Maybe.withDefault s.seat s.anon, s.seat )) (sortedSeats competition)
+
+    else
+        sortedSeats competition
 
 
 {-| The seat the spotlight features at a local time (pinned, or the

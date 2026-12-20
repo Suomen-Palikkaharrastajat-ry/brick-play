@@ -509,6 +509,7 @@ type Msg
     | ExportMpd
     | ExportContactSheet
     | ToggleRemote
+    | ToggleMoreActions
     | SetStageView CompetitionStage.View
     | PinSpotlight (Maybe Int)
     | StepSpotlight Int
@@ -3429,7 +3430,10 @@ step msg model =
                     ( model, Cmd.none )
 
         ToggleRemote ->
-            ( mapCompetition (\c -> { c | remoteOpen = not c.remoteOpen }) model, Cmd.none )
+            ( mapCompetition (\c -> { c | remoteOpen = not c.remoteOpen, moreOpen = False }) model, Cmd.none )
+
+        ToggleMoreActions ->
+            ( mapCompetition (\c -> { c | moreOpen = not c.moreOpen, remoteOpen = False }) model, Cmd.none )
 
         SetStageView stageView ->
             ( model, hostStageCmd model [ ( "view", Encode.string (CompetitionStage.viewName stageView) ) ] )
@@ -4416,7 +4420,17 @@ subscriptions model =
         , case model.competition of
             Just c ->
                 Sub.batch
-                    [ Time.every 1000 CompetitionTick
+                    [ -- The spotlight switches on the server clock: tick finer while it
+                      -- shows, so projectors side by side switch together (≤ 250 ms
+                      -- apart instead of up to a second).
+                      Time.every
+                        (if spotlightSeat model c /= Nothing then
+                            250
+
+                         else
+                            1000
+                        )
+                        CompetitionTick
                     , if not model.reducedMotion && spotlightSeat model c /= Nothing then
                         Browser.Events.onAnimationFrameDelta SpotlightSpin
 
@@ -8959,7 +8973,7 @@ viewCompetitionGrid model c =
                         en
 
             seats =
-                Competition.sortedSeats c
+                Competition.displaySeats c
 
             isHost =
                 c.role == Competition.Host
@@ -8975,62 +8989,12 @@ viewCompetitionGrid model c =
             , Attr.style "display" "flex"
             , Attr.style "flex-direction" "column"
             ]
-            [ header
-                [ Attr.style "position" "sticky"
-                , Attr.style "top" "0"
-                , Attr.style "z-index" "20"
-                , Attr.style "display" "flex"
-                , Attr.style "flex-wrap" "wrap"
-                , Attr.style "align-items" "center"
-                , Attr.style "gap" "8px 12px"
-                , Attr.style "padding" "10px 16px"
-                , Attr.style "border-bottom" "1px solid rgba(255, 255, 255, 0.1)"
-                , Attr.style "background" "color-mix(in srgb, var(--color-bg-dark) 95%, transparent)"
-                ]
-                [ span
-                    [ Attr.attribute "data-testid" "competition-badge"
-                    , Attr.style "padding" "4px 12px"
-                    , Attr.style "border" "1px solid rgba(255, 255, 255, 0.15)"
-                    , Attr.style "background" "rgba(255, 255, 255, 0.08)"
-                    , Attr.style "font-size" "12px"
-                    , Attr.style "font-weight" "700"
-                    , Attr.style "letter-spacing" "0.05em"
-                    ]
-                    [ text (t "KISA · " "COMPETITION · " ++ c.room) ]
-                , span
-                    [ Attr.attribute "data-testid" "competition-counts"
-                    , Attr.style "font-size" "14px"
-                    , Attr.style "color" "rgba(255, 255, 255, 0.7)"
-                    ]
-                    [ text (competitionCountsText model.language c) ]
-                , competitionPhasePill model c "14px"
-                , div [ Attr.style "flex" "1" ] []
-                , if isHost then
-                    competitionHostActions model c
+            [ competitionGridHeader model c
+            , if c.moreOpen && gridNarrow model then
+                competitionMoreMenu model c
 
-                  else
-                    text ""
-                , if isHost then
-                    gridButtonWith
-                        [ Attr.attribute "aria-expanded"
-                            (if c.remoteOpen then
-                                "true"
-
-                             else
-                                "false"
-                            )
-                        ]
-                        "stage-remote-toggle"
-                        FeatherIcons.sliders
-                        (t "Ohjaa esitystä" "Presentation remote")
-                        (Just ToggleRemote)
-
-                  else
-                    text ""
-                , competitionExportButtons model c
-                , gridButton "copy-competition-link" FeatherIcons.link (t "Kopioi osallistujan linkki" "Copy participant link") (CopyText (Competition.participantUrl model.baseUrl c))
-                , gridButton "presentation-toggle" FeatherIcons.maximize (t "Esitystila" "Presentation") TogglePresentation
-                ]
+              else
+                text ""
             , if isHost && c.remoteOpen then
                 stageRemote model c
 
@@ -9064,6 +9028,210 @@ viewCompetitionGrid model c =
                 Nothing ->
                     text ""
             ]
+
+
+{-| The grid's header. On a wide screen every action is a labelled button.
+Under 640 px (the host's phone) it stays two short rows: the room, the timer and
+a "more" button, then the host's start/end/+5 min and the remote; export, the
+participant link and presentation mode move into the "more" menu, so the remote
+sheet below is reachable one-handed.
+-}
+competitionGridHeader : Model -> Competition -> Html Msg
+competitionGridHeader model c =
+    let
+        t =
+            pickText model.language
+
+        narrow =
+            gridNarrow model
+
+        isHost =
+            c.role == Competition.Host
+
+        remoteToggle =
+            gridButtonWith
+                [ Attr.attribute "aria-expanded"
+                    (if c.remoteOpen then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , Attr.attribute "aria-label" (t "Ohjaa esitystä" "Presentation remote")
+                ]
+                "stage-remote-toggle"
+                FeatherIcons.sliders
+                (if narrow then
+                    t "Ohjaa" "Remote"
+
+                 else
+                    t "Ohjaa esitystä" "Presentation remote"
+                )
+                (Just ToggleRemote)
+
+        hostRow =
+            if isHost then
+                [ competitionHostActions model c, remoteToggle ]
+
+            else
+                []
+    in
+    header
+        [ Attr.style "position" "sticky"
+        , Attr.style "top" "0"
+        , Attr.style "z-index" "20"
+        , Attr.style "display" "flex"
+        , Attr.style "flex-wrap" "wrap"
+        , Attr.style "align-items" "center"
+        , Attr.style "gap" "8px 12px"
+        , Attr.style "padding"
+            (if narrow then
+                "8px 12px"
+
+             else
+                "10px 16px"
+            )
+        , Attr.style "border-bottom" "1px solid rgba(255, 255, 255, 0.1)"
+        , Attr.style "background" "color-mix(in srgb, var(--color-bg-dark) 95%, transparent)"
+        ]
+        (if narrow then
+            [ competitionBadge model c
+            , competitionPhasePill model c "13px"
+            , div [ Attr.style "flex" "1" ] []
+            , gridButtonWith
+                [ Attr.attribute "aria-expanded"
+                    (if c.moreOpen then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , Attr.attribute "aria-controls" "competition-more-menu"
+                , Attr.attribute "aria-label" (t "Lisää toimintoja" "More actions")
+                , Attr.style "padding" "6px 10px"
+                ]
+                "competition-more-toggle"
+                FeatherIcons.moreHorizontal
+                ""
+                (Just ToggleMoreActions)
+            ]
+                ++ (if isHost then
+                        [ div
+                            [ Attr.attribute "data-testid" "competition-host-row"
+                            , Attr.style "flex-basis" "100%"
+                            , Attr.style "display" "flex"
+                            , Attr.style "flex-wrap" "wrap"
+                            , Attr.style "gap" "8px"
+                            ]
+                            hostRow
+                        ]
+
+                    else
+                        []
+                   )
+
+         else
+            [ competitionBadge model c
+            , competitionCountsLine model c
+            , competitionPhasePill model c "14px"
+            , namesPrivateHint model c
+            , div [ Attr.style "flex" "1" ] []
+            ]
+                ++ hostRow
+                ++ competitionSecondaryActions model c
+        )
+
+
+{-| The competition grid's phone layout (the remote's bottom sheet too).
+-}
+gridNarrow : Model -> Bool
+gridNarrow model =
+    model.windowWidth > 0 && model.windowWidth < 640
+
+
+competitionBadge : Model -> Competition -> Html Msg
+competitionBadge model c =
+    span
+        [ Attr.attribute "data-testid" "competition-badge"
+        , Attr.style "padding" "4px 12px"
+        , Attr.style "border" "1px solid rgba(255, 255, 255, 0.15)"
+        , Attr.style "background" "rgba(255, 255, 255, 0.08)"
+        , Attr.style "font-size" "12px"
+        , Attr.style "font-weight" "700"
+        , Attr.style "letter-spacing" "0.05em"
+        ]
+        [ text (pickText model.language "KISA · " "COMPETITION · " ++ c.room) ]
+
+
+competitionCountsLine : Model -> Competition -> Html Msg
+competitionCountsLine model c =
+    span
+        [ Attr.attribute "data-testid" "competition-counts"
+        , Attr.style "font-size" "14px"
+        , Attr.style "color" "rgba(255, 255, 255, 0.7)"
+        ]
+        [ text (competitionCountsText model.language c) ]
+
+
+{-| Export, the participant link and presentation mode: header buttons on a
+wide screen, the "more" menu on a phone.
+-}
+competitionSecondaryActions : Model -> Competition -> List (Html Msg)
+competitionSecondaryActions model c =
+    let
+        t =
+            pickText model.language
+    in
+    [ competitionExportButtons model c
+    , gridButton "copy-competition-link" FeatherIcons.link (t "Kopioi osallistujan linkki" "Copy participant link") (CopyText (Competition.participantUrl model.baseUrl c))
+    , gridButton "presentation-toggle" FeatherIcons.maximize (t "Esitystila" "Presentation") TogglePresentation
+    ]
+
+
+{-| The phone header's "more" menu: the counts, the host's names reminder and
+the secondary actions.
+-}
+competitionMoreMenu : Model -> Competition -> Html Msg
+competitionMoreMenu model c =
+    div
+        [ Attr.id "competition-more-menu"
+        , Attr.attribute "data-testid" "competition-more-menu"
+        , Attr.style "display" "flex"
+        , Attr.style "flex-wrap" "wrap"
+        , Attr.style "align-items" "center"
+        , Attr.style "gap" "8px"
+        , Attr.style "padding" "8px 12px"
+        , Attr.style "border-bottom" "1px solid rgba(255, 255, 255, 0.1)"
+        , Attr.style "background" "color-mix(in srgb, var(--color-bg-dark) 92%, white)"
+        ]
+        ([ div [ Attr.style "flex-basis" "100%", Attr.style "display" "flex", Attr.style "flex-wrap" "wrap", Attr.style "gap" "8px 12px", Attr.style "align-items" "center" ]
+            [ competitionCountsLine model c, namesPrivateHint model c ]
+         ]
+            ++ competitionSecondaryActions model c
+        )
+
+
+{-| A reminder on the host's screen while names are hidden: the names on it are
+for the host only (a projector opened in the browser that holds the host key
+is a host screen, so it should be in presentation mode, which is neutral).
+-}
+namesPrivateHint : Model -> Competition -> Html Msg
+namesPrivateHint model c =
+    if c.role == Competition.Host && not c.namesShown then
+        span
+            [ Attr.attribute "data-testid" "names-private-hint"
+            , Attr.style "display" "inline-flex"
+            , Attr.style "align-items" "center"
+            , Attr.style "gap" "6px"
+            , Attr.style "font-size" "13px"
+            , Attr.style "color" "#fde68a"
+            ]
+            [ FeatherIcons.eyeOff |> FeatherIcons.withSize 14 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ]
+            , text (pickText model.language "Vain sinä näet nimet" "Only you see the names")
+            ]
+
+    else
+        text ""
 
 
 competitionCountsText : Language -> Competition -> String
@@ -9231,7 +9399,8 @@ exportMpdCmd lang c =
                 , room = c.room
                 , entries =
                     Competition.exportEntries lang c
-                        |> List.map (\e -> { seat = e.seat, label = e.label, bytes = e.bytes })
+                        -- The display number while names are hidden (see `exportEntries`).
+                        |> List.map (\e -> { seat = e.number, label = e.label, bytes = e.bytes })
                 }
     in
     competitionCommand "downloadText"
@@ -9505,7 +9674,7 @@ viewPresentation model c =
             12
 
         seats =
-            Competition.sortedSeats c
+            Competition.displaySeats c
 
         phase =
             Competition.phase model.nowMillis c
@@ -9860,7 +10029,7 @@ stageRemote model c =
             pickText model.language
 
         narrow =
-            model.windowWidth > 0 && model.windowWidth < 640
+            gridNarrow model
 
         stage =
             c.stage
@@ -9912,22 +10081,43 @@ stageRemote model c =
                     []
                )
         )
-        [ section (t "Näkymä" "View")
+        [ div [ Attr.style "display" "flex", Attr.style "align-items" "center", Attr.style "gap" "8px" ]
+            [ h2 [ Attr.style "flex" "1", Attr.style "margin" "0", Attr.style "font-size" "15px", Attr.style "font-weight" "700" ]
+                [ text (t "Ohjaa esitystä" "Presentation remote") ]
+            , button
+                [ Attr.type_ "button"
+                , Attr.attribute "data-testid" "stage-remote-close"
+                , Attr.attribute "aria-label" (t "Sulje" "Close")
+                , onClick ToggleRemote
+                , Attr.style "display" "inline-flex"
+                , Attr.style "align-items" "center"
+                , Attr.style "justify-content" "center"
+                , Attr.style "min-width" "40px"
+                , Attr.style "min-height" "40px"
+                , Attr.style "border-radius" "6px"
+                , Attr.style "border" "1px solid rgba(255, 255, 255, 0.25)"
+                , Attr.style "background" "rgba(255, 255, 255, 0.08)"
+                , Attr.style "color" "var(--color-text-on-dark)"
+                , Attr.style "cursor" "pointer"
+                ]
+                [ FeatherIcons.x |> FeatherIcons.withSize 18 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ] ]
+            ]
+        , section (t "Näkymä" "View")
             [ row
                 [ remoteChip "stage-view-grid" FeatherIcons.grid (t "Ruudukko" "Grid") (stage.view == CompetitionStage.GridView) (Just (SetStageView CompetitionStage.GridView))
                 , remoteChip "stage-view-spotlight" FeatherIcons.monitor (t "Esittely" "Spotlight") (stage.view == CompetitionStage.SpotlightView) (Just (SetStageView CompetitionStage.SpotlightView))
                 ]
             ]
         , section (t "Esittely" "Spotlight")
-            [ row
+            [ span
+                [ Attr.attribute "data-testid" "spotlight-current"
+                , Attr.attribute "aria-live" "polite"
+                , Attr.style "font-weight" "700"
+                , Attr.style "overflow-wrap" "anywhere"
+                ]
+                [ text (Maybe.map (Competition.gridLabel model.language c) featured |> Maybe.withDefault "–") ]
+            , row
                 [ remoteChip "spotlight-prev" FeatherIcons.chevronLeft (t "Edellinen" "Previous") False (whenTrue hasBuilds (StepSpotlight -1))
-                , span
-                    [ Attr.attribute "data-testid" "spotlight-current"
-                    , Attr.style "min-width" "8rem"
-                    , Attr.style "font-weight" "700"
-                    , Attr.style "overflow-wrap" "anywhere"
-                    ]
-                    [ text (Maybe.map (Competition.gridLabel model.language c) featured |> Maybe.withDefault "–") ]
                 , remoteChip "spotlight-next" FeatherIcons.chevronRight (t "Seuraava" "Next") False (whenTrue hasBuilds (StepSpotlight 1))
                 ]
             , row
@@ -10129,7 +10319,7 @@ presentationLobby model c bodyHeight shortUrl url =
                             ]
                             [ text (Competition.seatLabel model.language c seat) ]
                     )
-                    (Competition.sortedSeats c)
+                    (Competition.displaySeats c)
                 )
             ]
         ]

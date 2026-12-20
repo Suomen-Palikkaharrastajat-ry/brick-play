@@ -704,7 +704,7 @@ exportTests =
                     |> .competition
                     |> Maybe.map (Competition.exportEntries I18n.En)
                     |> Expect.equal
-                        (Just [ { seat = 3, label = "Veeti", bricks = 2, bytes = [ 1, 2 ], thumbnail = "data:image/webp;base64,AA" } ])
+                        (Just [ { seat = 3, number = 3, label = "Veeti", bricks = 2, bytes = [ 1, 2 ], thumbnail = "data:image/webp;base64,AA" } ])
         ]
 
 
@@ -895,6 +895,64 @@ stageTests =
                     , \_ -> shows False "stage-remote" (Tuple.first (update ToggleRemote spectator))
                     ]
                     ()
+        , test "on a phone the host header is compact: secondary actions sit in the more menu" <|
+            \_ ->
+                let
+                    phone =
+                        { host | windowWidth = 390 } |> namesFrame False [] |> seat [ ( "bytes", Encode.list Encode.int [ 1 ] ) ] |> at (startAt + 1000)
+
+                    menu =
+                        Tuple.first (update ToggleMoreActions phone)
+
+                    inHeader testId m n =
+                        view m
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.tag "header" ]
+                            |> Query.findAll [ Selector.attribute (attr testId) ]
+                            |> Query.count (Expect.equal n)
+                in
+                Expect.all
+                    [ \_ -> inHeader "stage-remote-toggle" phone 1
+                    , \_ -> inHeader "end-now" phone 1
+                    , \_ -> inHeader "competition-more-toggle" phone 1
+                    , \_ -> inHeader "export-mpd" phone 0
+                    , \_ -> inHeader "presentation-toggle" phone 0
+                    , \_ -> shows False "competition-more-menu" phone
+                    , \_ ->
+                        view menu
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "competition-more-menu") ]
+                            |> Query.has
+                                [ Selector.attribute (attr "export-mpd")
+                                , Selector.attribute (attr "copy-competition-link")
+                                , Selector.attribute (attr "presentation-toggle")
+                                , Selector.attribute (attr "names-private-hint")
+                                ]
+                    , \_ -> shows False "competition-more-menu" (Tuple.first (update ToggleRemote menu))
+                    , \_ -> shows False "competition-more-toggle" { host | windowWidth = 1280 }
+                    , \_ -> inHeader "presentation-toggle" { host | windowWidth = 1280 } 1
+                    ]
+                    ()
+        , test "the remote closes from inside, and announces the featured build" <|
+            \_ ->
+                let
+                    opened =
+                        host |> twoBuilds |> at (startAt + 1000) |> update ToggleRemote |> Tuple.first
+                in
+                Expect.all
+                    [ \_ -> shows False "stage-remote" (Tuple.first (update ToggleRemote opened))
+                    , \_ ->
+                        view opened
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "stage-remote-close") ]
+                            |> Query.has [ Selector.attribute (Html.Attributes.attribute "aria-label" "Close") ]
+                    , \_ ->
+                        view opened
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "spotlight-current") ]
+                            |> Query.has [ Selector.attribute (Html.Attributes.attribute "aria-live" "polite") ]
+                    ]
+                    ()
         , test "the remote marks the current view and interval, and the names switch" <|
             \_ ->
                 host
@@ -934,11 +992,12 @@ namesTests =
                 in
                 Expect.all
                     [ \m ->
+                        -- Ordered by display number, not by seat (join order).
                         view (at (startAt + 1000) m)
                             |> Query.fromHtml
                             |> Query.findAll [ Selector.attribute (attr "competition-card") ]
                             |> Query.first
-                            |> Query.has [ Selector.text "Build 5" ]
+                            |> Query.has [ Selector.text "Build 2" ]
                     , \m -> noName (m |> at (startAt - 1000) |> present)
                     , \m ->
                         view (m |> at (startAt - 1000) |> present)
@@ -1025,6 +1084,42 @@ namesTests =
                         spectator |> namesFrame False []
                 in
                 Expect.equal m (Tuple.first (update (SetNamesShown True) m))
+        , test "while hidden, grids and exports go by display number, not by seat (join order)" <|
+            \_ ->
+                let
+                    hidden =
+                        spectator |> namesFrame False [] |> twoBuilds |> at (startAt + 1000)
+
+                    cardSeats m =
+                        view m
+                            |> Query.fromHtml
+                            |> Query.findAll [ Selector.attribute (attr "competition-card") ]
+                            |> Query.index 0
+                            |> Query.has [ Selector.attribute (Html.Attributes.attribute "data-seat" "2") ]
+                in
+                Expect.all
+                    [ \_ -> cardSeats hidden
+                    , \_ -> cardSeats (present hidden)
+                    , \_ ->
+                        hidden.competition
+                            |> Maybe.map (Competition.exportEntries I18n.En >> List.map (\e -> ( e.seat, e.number, e.label )))
+                            |> Expect.equal (Just [ ( 2, 2, "Build 2" ), ( 1, 5, "Build 5" ) ])
+                    , \_ ->
+                        hidden
+                            |> namesFrame True [ ( 1, "Aino" ), ( 2, "Eetu" ) ]
+                            |> .competition
+                            |> Maybe.map (Competition.exportEntries I18n.En >> List.map (\e -> ( e.seat, e.number, e.label )))
+                            |> Expect.equal (Just [ ( 1, 1, "Aino" ), ( 2, 2, "Eetu" ) ])
+                    ]
+                    ()
+        , test "the host's screen says the names are for the host only while hidden" <|
+            \_ ->
+                Expect.all
+                    [ \_ -> shows True "names-private-hint" (host |> namesFrame False [])
+                    , \_ -> shows False "names-private-hint" (host |> namesFrame True [])
+                    , \_ -> shows False "names-private-hint" (spectator |> namesFrame False [])
+                    ]
+                    ()
         , test "a participant still sees their own name while names are hidden" <|
             \_ ->
                 seated
