@@ -13,12 +13,13 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const jsonPath = join(root, 'tests/fixtures/competition-payloads.json')
 const elmPath = join(root, 'tests/CompetitionFixtures.elm')
 
-/** An Elm string literal for a plain ASCII string (JSON escapes are Elm escapes too). */
+/** An Elm string literal (JSON's escapes for quotes and backslashes are Elm's too; other characters stay literal). */
 export function elmString(value) {
   const literal = JSON.stringify(String(value))
-  if (/\\u|[^\x20-\x7e]/.test(literal)) {
+  if (/\\u/.test(literal)) {
     throw new Error(`fixture string needs escapes Elm does not share with JSON: ${literal}`)
   }
+  // Other characters stay literal (UTF-8 source), as elm-format writes them.
   return literal
 }
 

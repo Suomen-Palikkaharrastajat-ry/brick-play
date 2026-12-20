@@ -4,7 +4,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { decodePayload, summarize, validateBuild, base64ToBytes } from './competition-reference.mjs'
+import { decodePayload, summarize, validateBuild, validateStarter, base64ToBytes } from './competition-reference.mjs'
 import { generate } from '../scripts/gen-competition-fixtures.mjs'
 
 const fixtureUrl = new URL('./fixtures/competition-payloads.json', import.meta.url)
@@ -90,4 +90,30 @@ test('glued yaw placements come back as quaternions after an Elm round trip (§1
 test('tests/CompetitionFixtures.elm is generated from the JSON', () => {
   const elm = readFileSync(new URL('./CompetitionFixtures.elm', import.meta.url), 'utf8')
   assert.equal(elm, generate(fixtures))
+})
+
+test('every create-time starter case is judged as expected', () => {
+  assert.ok(fixtures.starters.length > 0)
+  for (const s of fixtures.starters) {
+    assert.ok(byName[s.payload], s.name)
+    assert.equal(validateStarter(decodedOf(s.payload)), s.expect, s.name)
+  }
+})
+
+test('submodel names are UTF-8 and match references by LDraw name', () => {
+  const decoded = decodedOf('submodel-non-ascii')
+  assert.deepEqual(
+    decoded.submodels.map((s) => s.name),
+    ['Talo ä.ldr']
+  )
+  assert.equal(byName['submodel-non-ascii'].decoded.bricks, 1)
+})
+
+test('a prepared grouped starter carries no loose submodel reference', () => {
+  const board = decodedOf('set-grouped-partial-board')
+  const prepared = decodedOf('set-grouped-partial-starter')
+  assert.equal(board.submodels.length, 1)
+  assert.equal(prepared.submodels.length, 0)
+  assert.equal(validateBuild(board, board, 'set').reason, 'submodels_changed')
+  assert.deepEqual(validateBuild(prepared, prepared, 'set'), { ok: true, bricks: 4 })
 })

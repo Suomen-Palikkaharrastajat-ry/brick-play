@@ -30,6 +30,7 @@ import Link
 import Math.Matrix4 as Mat4 exposing (Mat4)
 import Math.Vector3 as Vec3 exposing (vec3)
 import Set
+import ShareModal
 import Studio.HashPayload as HashPayload exposing (KitItem, Mat3Record)
 import Test exposing (Test, describe, test)
 
@@ -78,6 +79,22 @@ suite =
                     Expect.equal (Just (bytesOf "rot-orthogonal-glued"))
                         (reencode (bytesOf "rot-orthogonal-glued"))
             ]
+        , test "a prepared set starter has no loose submodel reference" <|
+            \_ ->
+                let
+                    prepared =
+                        ShareModal.gameStarterDocument True groupedPartialDoc
+
+                    looseReferences d =
+                        Document.placements d
+                            |> List.filter (\p -> Document.isSubmodelReference p d && not (Document.isPlacementGlued p.id d))
+                            |> List.length
+                in
+                Expect.equal ( 1, 0, 2 )
+                    ( looseReferences groupedPartialDoc
+                    , looseReferences prepared
+                    , List.length (Document.placements prepared) - List.length baseGlued
+                    )
         , describe "raw payloads"
             [ test "bad magic and truncated bytes do not decode" <|
                 \_ ->
@@ -118,6 +135,10 @@ builders =
     , ( "submodel-glued-ref", Link.setSharePayload submodelDoc submodelKit )
     , ( "submodel-within-kit", Link.partialSetPayload (withLoose [ loose "3001.dat" 4 ( 0, -48, 0 ) ] submodelDoc) submodelKit )
     , ( "submodel-unglued-ref", Link.partialSetPayload (withLoose [ loose "wall.ldr" 16 ( 80, -24, 0 ) ] submodelDoc) submodelKit )
+    , ( "submodel-non-ascii", Link.setSharePayload nonAsciiDoc submodelKit )
+    , ( "set-grouped-partial-board", Link.partialSetPayload groupedPartialDoc setKit )
+    , ( "set-grouped-partial-starter", Link.partialSetPayload (ShareModal.gameStarterDocument True groupedPartialDoc) setKit )
+    , ( "set-empty-kit", Link.fixedModelPayload baseDoc )
     , ( "too-many-parts", Link.freePayload (withLoose (List.repeat 3001 (loose "3024.dat" 15 ( 0, 0, 0 ))) Document.empty) )
     ]
 
@@ -348,6 +369,41 @@ submodelDoc =
     twoFiles
         |> addAll "main.ldr" True [ loose "3035.dat" 2 ( 0, 0, 0 ), loose "wall.ldr" 16 ( 0, -8, 0 ) ]
         |> addAll "wall.ldr" True [ loose "3001.dat" 1 ( 0, 0, 0 ), loose "3001.dat" 1 ( 0, -24, 0 ) ]
+        |> Document.clearTouched
+
+
+{-| A glued reference to a submodel with a non-ASCII name (UTF-8 on the wire).
+-}
+nonAsciiDoc : Document
+nonAsciiDoc =
+    let
+        twoFiles =
+            { submodels = [ { name = "main.ldr", entries = [] }, { name = "Talo ä.ldr", entries = [] } ]
+            , nextId = 1
+            , touched = Set.empty
+            }
+    in
+    twoFiles
+        |> addAll "main.ldr" True [ loose "Talo ä.ldr" 16 ( 0, -8, 0 ) ]
+        |> addAll "Talo ä.ldr" True [ loose "3001.dat" 1 ( 0, 0, 0 ) ]
+        |> Document.clearTouched
+
+
+{-| A partially built set whose loose parts were grouped: the group is a loose
+submodel reference, which a set build may not hold.
+-}
+groupedPartialDoc : Document
+groupedPartialDoc =
+    let
+        withLooseParts =
+            partialDoc
+
+        looseIds =
+            Document.placements withLooseParts
+                |> List.filter (\p -> not (Document.isGlued p.id withLooseParts))
+                |> List.map .id
+    in
+    Document.groupIntoSubmodel "group" looseIds withLooseParts
         |> Document.clearTouched
 
 

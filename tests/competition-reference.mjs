@@ -39,12 +39,6 @@ export function decodePayload(bytes) {
     const v = u16()
     return v >= 0x8000 ? v - 0x10000 : v
   }
-  const ascii = (len) => {
-    need(len)
-    const s = String.fromCharCode(...bytes.slice(pos, pos + len))
-    pos += len
-    return s
-  }
   const utf8 = (len) => {
     need(len)
     const s = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(bytes.slice(pos, pos + len)))
@@ -66,7 +60,7 @@ export function decodePayload(bytes) {
     if (flags & 0xf0) throw new Malformed()
     const mode = flags & 1 ? 'puzzle' : 'free'
     const parts = []
-    for (let n = u8(); n > 0; n--) parts.push(ensureDat(ascii(u8())))
+    for (let n = u8(); n > 0; n--) parts.push(ensureDat(utf8(u8())))
     const colors = []
     for (let n = u8(); n > 0; n--) colors.push(u16())
     const placements = (count) => {
@@ -131,9 +125,35 @@ export function decodePayload(bytes) {
 
 export const kitKey = (part, color) => `${part.toLowerCase()}:${color}`
 
+/** `LDraw.Parser.normaliseName`, which `Document.submodelByName` matches with. */
+export function normaliseName(raw) {
+  let v = raw.toLowerCase().replaceAll('\\', '/').trim()
+  for (;;) {
+    if (v.startsWith('./')) v = v.slice(2)
+    else if (v.startsWith('/')) v = v.slice(1)
+    else if (v.startsWith('ldraw/')) v = v.slice(6)
+    else break
+  }
+  if (v.startsWith('parts/s/')) return 's/' + v.slice(8)
+  if (v.startsWith('parts/')) return v.slice(6)
+  if (v.startsWith('p/48/')) return '48/' + v.slice(5)
+  if (v.startsWith('p/8/')) return '8/' + v.slice(4)
+  if (v.startsWith('p/')) return v.slice(2)
+  if (v.startsWith('models/')) return v.slice(7)
+  return v
+}
+
+function referenceNames(decoded) {
+  const names = new Set()
+  for (const s of decoded.submodels) {
+    names.add(normaliseName(s.name))
+    names.add(normaliseName(ensureDat(s.name)))
+  }
+  return names
+}
+
 function isReference(decoded, placement) {
-  const name = placement.part.toLowerCase()
-  return decoded.submodels.some((s) => s.name.toLowerCase() === name)
+  return placement.part.trim() !== '' && referenceNames(decoded).has(normaliseName(placement.part))
 }
 
 function allLists(decoded) {
@@ -152,6 +172,8 @@ export function bricksOf(decoded) {
 function countBy(list, key) {
   const counts = {}
   for (const item of list) counts[key(item)] = (counts[key(item)] || 0) + (item.count ?? 1)
+  // A zero count offers nothing: treat it as absent.
+  for (const k of Object.keys(counts)) if (counts[k] === 0) delete counts[k]
   return counts
 }
 
@@ -191,21 +213,24 @@ export function validateBuild(starter, build, kind) {
   const key = (item) => kitKey(item.part, item.color)
   const kit = countBy(starter.kit, key)
   if (!sameCounts(kit, countBy(build.kit, key))) return { ok: false, reason: 'kit_changed' }
-  if (!sameGlued(starter.main.glued, build.main.glued)) return { ok: false, reason: 'glued_changed' }
-  const names = (d) => d.submodels.map((s) => s.name.toLowerCase()).sort()
-  const sn = names(starter)
+  // §4.2 order: mode → kit → submodel names → unglued references → glued base → loose counts.
+  const names = (d) => d.submodels.map((x) => normaliseName(x.name))
+  const sn = new Set(names(starter))
   const bn = names(build)
-  if (sn.length !== bn.length || sn.some((n, i) => n !== bn[i])) return { ok: false, reason: 'submodels_changed' }
-  for (const s of starter.submodels) {
-    const b = build.submodels.find((x) => x.name.toLowerCase() === s.name.toLowerCase())
-    if (!sameGlued(s.glued, b.glued)) return { ok: false, reason: 'glued_changed' }
+  if (new Set(bn).size !== bn.length || bn.length !== sn.size || bn.some((n) => !sn.has(n))) {
+    return { ok: false, reason: 'submodels_changed' }
   }
   for (const list of allLists(build)) {
     if (list.loose.some((p) => isReference(build, p))) return { ok: false, reason: 'submodels_changed' }
   }
+  if (!sameGlued(starter.main.glued, build.main.glued)) return { ok: false, reason: 'glued_changed' }
+  for (const sub of starter.submodels) {
+    const other = build.submodels.find((x) => normaliseName(x.name) === normaliseName(sub.name))
+    if (!sameGlued(sub.glued, other.glued)) return { ok: false, reason: 'glued_changed' }
+  }
   const used = {}
   for (const list of allLists(build)) {
-    for (const p of list.loose) used[key(p)] = (used[key(p)] || 0) + 1
+    for (const p of list.loose) if (!isReference(build, p)) used[key(p)] = (used[key(p)] || 0) + 1
   }
   for (const [k, count] of Object.entries(used)) {
     const [part, color] = [k.slice(0, k.lastIndexOf(':')), Number(k.slice(k.lastIndexOf(':') + 1))]
@@ -230,4 +255,22 @@ export function summarize(decoded) {
 
 export function base64ToBytes(b64) {
   return Array.from(Buffer.from(b64, 'base64'))
+}
+
+function hasGluedYaw(decoded) {
+  return allLists(decoded).some((list) => list.glued.some((p) => p.rot.mode === 1))
+}
+
+/**
+ * Create-time starter rules (plan §3.1, CR-7) → `'ok'` or `'bad_starter'`: the
+ * starter decodes; free mode is fine; a puzzle needs a kit block, a non-empty
+ * kit without zero counts, no glued yaw placements, and must pass its own
+ * validation.
+ */
+export function validateStarter(decoded) {
+  if (decoded.error) return 'bad_starter'
+  if (decoded.mode === 'free') return 'ok'
+  if (decoded.kit === null || decoded.kit.length === 0 || decoded.kit.some((k) => k.count === 0)) return 'bad_starter'
+  if (hasGluedYaw(decoded)) return 'bad_starter'
+  return validateBuild(decoded, decoded, 'set').ok ? 'ok' : 'bad_starter'
 }

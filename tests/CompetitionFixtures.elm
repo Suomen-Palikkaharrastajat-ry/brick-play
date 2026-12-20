@@ -150,6 +150,26 @@ fixtures =
       , raw = False
       , decoded = "null"
       }
+    , { name = "submodel-non-ascii"
+      , b64 = "QkYBDwILdGFsbyDDpC5sZHIEMzAwMQMQAAEABAABAAAAAAAPAAAAAQECAgELVGFsbyDDpC5sZHIBAAEBAAAAAAAA"
+      , raw = False
+      , decoded = "{\"mode\":\"puzzle\",\"kit\":[{\"part\":\"3001.dat\",\"color\":4,\"count\":2}],\"glued\":[{\"part\":\"talo ä.ldr\",\"color\":16,\"rot\":{\"mode\":0,\"base\":0},\"x\":0,\"y\":-8,\"z\":0}],\"looseCounts\":{},\"submodels\":[{\"name\":\"Talo ä.ldr\",\"glued\":[{\"part\":\"3001.dat\",\"color\":1,\"rot\":{\"mode\":0,\"base\":0},\"x\":0,\"y\":0,\"z\":0}],\"looseCounts\":{}}],\"bricks\":1}"
+      }
+    , { name = "set-grouped-partial-board"
+      , b64 = "QkYBDwUEMzAzNQQzMDAxCWdyb3VwLmxkcgQzMDAzBDMwMjQGAgAOABAABAABAA8AAgAAAAAAAAABAQknDzwBAAICABMPAAMBAwIDBAMEBQQBCWdyb3VwLmxkcgAAAgABAwA8AAADBAB3AAA="
+      , raw = False
+      , decoded = "{\"mode\":\"puzzle\",\"kit\":[{\"part\":\"3001.dat\",\"color\":4,\"count\":2},{\"part\":\"3003.dat\",\"color\":1,\"count\":3},{\"part\":\"3024.dat\",\"color\":15,\"count\":4}],\"glued\":[{\"part\":\"3035.dat\",\"color\":2,\"rot\":{\"mode\":0,\"base\":0},\"x\":0,\"y\":0,\"z\":0},{\"part\":\"3001.dat\",\"color\":14,\"rot\":{\"mode\":0,\"base\":9},\"x\":-20,\"y\":-8,\"z\":30}],\"looseCounts\":{\"group.ldr:16\":1},\"submodels\":[{\"name\":\"group.ldr\",\"glued\":[],\"looseCounts\":{\"3001.dat:4\":1,\"3003.dat:1\":1}}],\"bricks\":4}"
+      }
+    , { name = "set-grouped-partial-starter"
+      , b64 = "QkYBBwQEMzAzNQQzMDAxBDMwMDMEMzAyNAUCAA4ABAABAA8AAgAAAAAAAAABAQknDzwCAAECACgPAAIDAHcAAAMBAgICAwMDBAQ="
+      , raw = False
+      , decoded = "{\"mode\":\"puzzle\",\"kit\":[{\"part\":\"3001.dat\",\"color\":4,\"count\":2},{\"part\":\"3003.dat\",\"color\":1,\"count\":3},{\"part\":\"3024.dat\",\"color\":15,\"count\":4}],\"glued\":[{\"part\":\"3035.dat\",\"color\":2,\"rot\":{\"mode\":0,\"base\":0},\"x\":0,\"y\":0,\"z\":0},{\"part\":\"3001.dat\",\"color\":14,\"rot\":{\"mode\":0,\"base\":9},\"x\":-20,\"y\":-8,\"z\":30}],\"looseCounts\":{\"3001.dat:4\":1,\"3003.dat:1\":1},\"submodels\":[],\"bricks\":4}"
+      }
+    , { name = "set-empty-kit"
+      , b64 = "QkYBBwIEMzAzNQQzMDAxAgIADgACAAAAAAAAAAEBCScPPAAAAA=="
+      , raw = False
+      , decoded = "{\"mode\":\"puzzle\",\"kit\":[],\"glued\":[{\"part\":\"3035.dat\",\"color\":2,\"rot\":{\"mode\":0,\"base\":0},\"x\":0,\"y\":0,\"z\":0},{\"part\":\"3001.dat\",\"color\":14,\"rot\":{\"mode\":0,\"base\":9},\"x\":-20,\"y\":-8,\"z\":30}],\"looseCounts\":{},\"submodels\":[],\"bricks\":2}"
+      }
     , { name = "malformed-truncated"
       , b64 = "QkYBBwQEMzAzNQQzMDAxBDMwMDMEMzAyNAUCAA4ABAABAA8AAgAAAAAAAAABAQknDzwAAAMBAgICAwMD"
       , raw = True
@@ -189,6 +209,11 @@ fixtures =
       , b64 = "QkYBAAEEMzAwMQEEAAEAAAAAgICAgIABAAA="
       , raw = True
       , decoded = "null"
+      }
+    , { name = "set-zero-count"
+      , b64 = "QkYBBwQEMzAzNQQzMDAxBDMwMDMEMzAyNAUCAA4ABAABAA8AAgAAAAAAAAABAQknDzwAAAMBAgICAwMDBAA="
+      , raw = True
+      , decoded = "{\"mode\":\"puzzle\",\"kit\":[{\"part\":\"3001.dat\",\"color\":4,\"count\":2},{\"part\":\"3003.dat\",\"color\":1,\"count\":3},{\"part\":\"3024.dat\",\"color\":15,\"count\":0}],\"glued\":[{\"part\":\"3035.dat\",\"color\":2,\"rot\":{\"mode\":0,\"base\":0},\"x\":0,\"y\":0,\"z\":0},{\"part\":\"3001.dat\",\"color\":14,\"rot\":{\"mode\":0,\"base\":9},\"x\":-20,\"y\":-8,\"z\":30}],\"looseCounts\":{},\"submodels\":[],\"bricks\":2}"
       }
     ]
 
@@ -232,4 +257,9 @@ cases =
     , { name = "submodel-accepts-own-starter", kind = "set", starter = "submodel-glued-ref", build = "submodel-glued-ref", expect = "ok" }
     , { name = "submodel-within-kit", kind = "set", starter = "submodel-glued-ref", build = "submodel-within-kit", expect = "ok" }
     , { name = "submodel-unglued-reference", kind = "set", starter = "submodel-glued-ref", build = "submodel-unglued-ref", expect = "submodels_changed" }
+    , { name = "submodel-non-ascii-accepts-own-starter", kind = "set", starter = "submodel-non-ascii", build = "submodel-non-ascii", expect = "ok" }
+    , { name = "grouped-partial-board-rejects-itself", kind = "set", starter = "set-grouped-partial-board", build = "set-grouped-partial-board", expect = "submodels_changed" }
+    , { name = "grouped-partial-starter-accepts-itself", kind = "set", starter = "set-grouped-partial-starter", build = "set-grouped-partial-starter", expect = "ok" }
+    , { name = "grouped-partial-starter-accepts-within-kit", kind = "set", starter = "set-grouped-partial-starter", build = "set-within-kit", expect = "ok" }
+    , { name = "grouped-partial-starter-rejects-grouped-build", kind = "set", starter = "set-grouped-partial-starter", build = "set-grouped-partial-board", expect = "submodels_changed" }
     ]

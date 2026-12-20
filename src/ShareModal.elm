@@ -23,7 +23,9 @@ module ShareModal exposing
     , gameParticipantUrl
     , gameSettings
     , gameSpectatorUrl
+    , gameStarterDocument
     , gameStarterPayload
+    , gameStarterProblem
     , generateRoomId
     , hasPlacedUnglued
     , init
@@ -107,6 +109,7 @@ type alias Model =
     , gameError : Maybe String
     , gameNeedsTotp : Bool
     , gameTotp : String
+    , showHostLink : Bool
     }
 
 
@@ -145,6 +148,7 @@ type Msg
     | GameCreated Created
     | GameCreateFailed String
     | ResetGame
+    | ToggleHostLink
 
 
 {-| Update ShareModal model state.
@@ -247,9 +251,13 @@ update msg model =
                         model.gameTotp
             }
 
+        ToggleHostLink ->
+            { model | showHostLink = not model.showHostLink }
+
         ResetGame ->
             { model
-                | gameCreated = Nothing
+                | showHostLink = False
+                , gameCreated = Nothing
                 , gameCreating = False
                 , gameError = Nothing
                 , gameTotp = ""
@@ -360,6 +368,7 @@ init kind =
     , gameError = Nothing
     , gameNeedsTotp = False
     , gameTotp = ""
+    , showHostLink = False
     }
 
 
@@ -389,6 +398,7 @@ initWithRoomId roomId kind =
     , gameError = Nothing
     , gameNeedsTotp = False
     , gameTotp = ""
+    , showHostLink = False
     }
 
 
@@ -508,16 +518,30 @@ gameHostUrl baseUrl created =
 
 
 {-| The starting payload a competition is created with: the chosen starting
-point's payload. Every placement that is glued through a glued submodel
-reference is glued directly first, so the server sees the same glued base the
-client locks (`Document.isPlacementGlued` is transitive, the wire format is not).
+point's payload, made from `gameStarterDocument`.
 -}
 gameStarterPayload : Build -> Model -> List Int
 gameStarterPayload build model =
     let
-        doc =
-            build.document
+        base =
+            effectiveGameBase build model
+    in
+    payloadFor base build.free (gameStarterDocument (base /= FreeBuilding) build.document) build.inventory
 
+
+{-| The board a competition starts from, prepared for the server's rules (plan
+§4.2, §6.3):
+
+  - every placement glued through a glued submodel reference is glued directly
+    (`Document.isPlacementGlued` is transitive, the wire format is not);
+  - for a parts set (`set` is True), every loose group (an unglued submodel
+    reference) is taken apart into its loose parts, because a set build may not
+    hold a loose submodel reference.
+
+-}
+gameStarterDocument : Bool -> Document -> Document
+gameStarterDocument set doc =
+    let
         transitivelyGlued =
             Document.placements doc
                 |> List.filter (\p -> Document.isPlacementGlued p.id doc && not (Document.isGlued p.id doc))
@@ -525,7 +549,49 @@ gameStarterPayload build model =
         glued =
             List.foldl (\p acc -> Document.setGlued True p.id acc) doc transitivelyGlued
     in
-    payloadFor (effectiveGameBase build model) build.free glued build.inventory
+    if set then
+        explodeLooseGroups 16 glued
+
+    else
+        glued
+
+
+explodeLooseGroups : Int -> Document -> Document
+explodeLooseGroups budget doc =
+    case
+        Document.placements doc
+            |> List.filter (\p -> Document.isSubmodelReference p doc && not (Document.isPlacementGlued p.id doc))
+    of
+        [] ->
+            doc
+
+        first :: _ ->
+            if budget <= 0 then
+                doc
+
+            else
+                explodeLooseGroups (budget - 1) (Document.explodeSubmodel first.id doc |> Document.pruneUnreferencedSubmodels)
+
+
+{-| Why the competition cannot be created from this starting point, if it
+cannot: a parts set whose kit would be empty has nothing to build with.
+-}
+gameStarterProblem : Language -> Build -> Model -> Maybe String
+gameStarterProblem lang build model =
+    case HashPayload.decodeBytes (gameStarterPayload build model) of
+        Just payload ->
+            if payload.mode == HashPayload.Puzzle && List.isEmpty (Maybe.withDefault [] payload.kit) then
+                Just
+                    (localized lang
+                        "Tässä lähtötilanteessa ei ole yhtään irtonaista osaa rakennettavaksi. Valitse vapaa rakentaminen tai jätä osia liimaamatta."
+                        "This starting point has no loose parts to build with. Choose free building, or leave some parts unglued."
+                    )
+
+            else
+                Nothing
+
+        Nothing ->
+            Nothing
 
 
 {-| The `competitionCommand` that creates the competition, once the clock is known.
@@ -533,6 +599,14 @@ gameStarterPayload build model =
 createCommand : Build -> Model -> Maybe Encode.Value
 createCommand build model =
     gameSettings model
+        |> Maybe.andThen
+            (\settings ->
+                if gameStarterProblem En build model == Nothing then
+                    Just settings
+
+                else
+                    Nothing
+            )
         |> Maybe.map
             (\settings ->
                 Encode.object
@@ -1935,15 +2009,33 @@ viewGameColumn lang config model =
                         , qr = False
                         , openLabel = Nothing
                         }
-                    , viewGameLinkCard lang
-                        config
-                        { testId = "game-host-card"
-                        , title = localized lang "Järjestäjän linkki – pidä salassa" "Host link – keep it secret"
-                        , hint = localized lang "Avaa ruudukon järjestäjänä: aloita, lopeta ja poista osallistujia." "Opens the grid as host: start, end and remove participants."
-                        , url = gameHostUrl config.baseUrl created
-                        , qr = False
-                        , openLabel = Just (localized lang "Avaa järjestäjän näkymä" "Open host view")
-                        }
+                    , if model.showHostLink then
+                        viewGameLinkCard lang
+                            config
+                            { testId = "game-host-card"
+                            , title = localized lang "Järjestäjän linkki – pidä salassa" "Host link – keep it secret"
+                            , hint = localized lang "Avaa ruudukon järjestäjänä: aloita, lopeta ja poista osallistujia." "Opens the grid as host: start, end and remove participants."
+                            , url = gameHostUrl config.baseUrl created
+                            , qr = False
+                            , openLabel = Just (localized lang "Avaa järjestäjän näkymä" "Open host view")
+                            }
+
+                      else
+                        button
+                            [ Attr.type_ "button"
+                            , Attr.attribute "data-testid" "game-show-host-link"
+                            , Html.Events.onClick (config.toMsg ToggleHostLink)
+                            , Attr.style "min-height" "36px"
+                            , Attr.style "padding" "8px 14px"
+                            , Attr.style "border-radius" "6px"
+                            , Attr.style "font-size" "12px"
+                            , Attr.style "font-weight" "600"
+                            , Attr.style "border" ("1px solid " ++ Theme.borderDefault)
+                            , Attr.style "background" Theme.panelSurface
+                            , Attr.style "color" Theme.textPrimary
+                            , Attr.style "cursor" "pointer"
+                            ]
+                            [ text (localized lang "Näytä isännän linkki (pidä salassa)" "Show host link (keep it secret)") ]
                     , button
                         [ Attr.type_ "button"
                         , Attr.attribute "data-testid" "game-new"
@@ -2289,46 +2381,63 @@ viewGameSettings lang config build model =
                         waitingForCode =
                             model.gameNeedsTotp && String.length model.gameTotp /= 6
 
+                        problem =
+                            gameStarterProblem lang build model
+
                         disabled =
-                            model.gameCreating || model.clock == Nothing || waitingForCode
+                            model.gameCreating || model.clock == Nothing || waitingForCode || problem /= Nothing
                     in
-                    [ button
-                        [ Attr.type_ "button"
-                        , Attr.attribute "data-testid" "game-create"
-                        , Attr.disabled disabled
-                        , Html.Events.onClick config.onCreateCompetition
-                        , Attr.style "min-height" "40px"
-                        , Attr.style "padding" "8px 14px"
-                        , Attr.style "border-radius" "6px"
-                        , Attr.style "border" "none"
-                        , Attr.style "font-size" "14px"
-                        , Attr.style "font-weight" "700"
-                        , Attr.style "background" "var(--color-brand)"
-                        , Attr.style "color" "var(--color-text-on-dark)"
-                        , Attr.style "cursor"
-                            (if disabled then
-                                "default"
+                    (case problem of
+                        Just hint ->
+                            [ div
+                                [ Attr.attribute "data-testid" "game-starter-problem"
+                                , Attr.style "font-size" "12px"
+                                , Attr.style "color" Theme.textMuted
+                                , Attr.style "line-height" "1.3"
+                                ]
+                                [ text hint ]
+                            ]
 
-                             else
-                                "pointer"
-                            )
-                        , Attr.style "opacity"
-                            (if disabled then
-                                "0.6"
+                        Nothing ->
+                            []
+                    )
+                        ++ [ button
+                                [ Attr.type_ "button"
+                                , Attr.attribute "data-testid" "game-create"
+                                , Attr.disabled disabled
+                                , Html.Events.onClick config.onCreateCompetition
+                                , Attr.style "min-height" "40px"
+                                , Attr.style "padding" "8px 14px"
+                                , Attr.style "border-radius" "6px"
+                                , Attr.style "border" "none"
+                                , Attr.style "font-size" "14px"
+                                , Attr.style "font-weight" "700"
+                                , Attr.style "background" "var(--color-brand)"
+                                , Attr.style "color" "var(--color-text-on-dark)"
+                                , Attr.style "cursor"
+                                    (if disabled then
+                                        "default"
 
-                             else
-                                "1"
-                            )
-                        ]
-                        [ text
-                            (if model.gameCreating then
-                                localized lang "Luodaan kisaa…" "Creating…"
+                                     else
+                                        "pointer"
+                                    )
+                                , Attr.style "opacity"
+                                    (if disabled then
+                                        "0.6"
 
-                             else
-                                localized lang "Luo kisa" "Create competition"
-                            )
-                        ]
-                    ]
+                                     else
+                                        "1"
+                                    )
+                                ]
+                                [ text
+                                    (if model.gameCreating then
+                                        localized lang "Luodaan kisaa…" "Creating…"
+
+                                     else
+                                        localized lang "Luo kisa" "Create competition"
+                                    )
+                                ]
+                           ]
 
                 else
                     []
