@@ -1,14 +1,16 @@
 module Step exposing
-    ( StepSize(..)
+    ( StepSize
     , all
     , apply
+    , cycle
     , icon
     , steps
     , title
     )
 
 {-| The move step Brick Play uses for keyboard nudges, the context ring's moves
-and body drags. It is the segmented control in the ring (Stud, ½ stud, Bit):
+and body drags. Delegates `StepSize`, `all`, `steps`, `cycle`, and `apply` to
+`Studio.Step`, and provides Brick Play's Feather icon names and English titles:
 
   - `Stud`: 20 LDU sideways and 24 LDU (one brick) up or down. The default.
   - `HalfStud`: 10 LDU sideways and 8 LDU (one plate) up or down, a deliberate
@@ -24,36 +26,34 @@ in Brick Play's model and persists across selections.
 -}
 
 import Studio.Core as Core
+import Studio.Step as StudioStep exposing (StepSize(..))
 
 
-{-| The three move steps.
+{-| The three move steps, shared with `Studio.Step`.
 -}
-type StepSize
-    = Stud
-    | HalfStud
-    | Bit
+type alias StepSize =
+    StudioStep.StepSize
 
 
 {-| The steps in the order the control shows them.
 -}
 all : List StepSize
 all =
-    [ Stud, HalfStud, Bit ]
+    StudioStep.all
 
 
 {-| The sideways and vertical move of a step, in LDU.
 -}
 steps : StepSize -> { horizontal : Float, vertical : Float }
-steps size =
-    case size of
-        Stud ->
-            { horizontal = 20, vertical = 24 }
+steps =
+    StudioStep.steps
 
-        HalfStud ->
-            { horizontal = 10, vertical = 8 }
 
-        Bit ->
-            { horizontal = 1, vertical = 1 }
+{-| Cycle through `Stud -> HalfStud -> Bit -> Stud`.
+-}
+cycle : StepSize -> StepSize
+cycle =
+    StudioStep.cycle
 
 
 {-| The icon name for a step size button.
@@ -89,7 +89,5 @@ title size =
 {-| Set the studio's move steps and fine mode to a step.
 -}
 apply : StepSize -> Core.Model -> Core.Model
-apply size studio =
-    studio
-        |> Core.setNudgeSteps (steps size)
-        |> Core.setFineMove (size == Bit)
+apply =
+    StudioStep.apply

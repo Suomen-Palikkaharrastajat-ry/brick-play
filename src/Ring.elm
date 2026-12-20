@@ -38,6 +38,7 @@ import Math.Vector3 as Vec3 exposing (Vec3)
 import Render.Camera as Camera exposing (Camera)
 import Step
 import Studio.Shortcuts exposing (NudgeDirection(..), TurnDirection(..))
+import Studio.Step as StudioStep exposing (StepSize(..))
 import UI.Focus as Focus
 import UI.Icon as Icon
 
@@ -341,9 +342,9 @@ px value =
 gridItems : Config msg -> List (Html msg)
 gridItems config =
     [ -- Row 0
-      stepSegment config Step.Stud
-    , stepSegment config Step.HalfStud
-    , stepSegment config Step.Bit
+      stepSegment config Stud
+    , stepSegment config HalfStud
+    , stepSegment config Bit
     , if config.free then
         glueButton config
 
@@ -504,9 +505,9 @@ stepSegment config size =
     in
     button
         [ Attr.type_ "button"
-        , Attr.attribute "aria-label" (stepName config.language size)
+        , Attr.attribute "aria-label" (StudioStep.name config.language size)
         , Attr.attribute "aria-pressed" (boolText pressed)
-        , Attr.title (stepTitle config.language size)
+        , Attr.title (StudioStep.tip config.language size)
         , onClick (config.onStep size)
         , Focus.keepFocusOnCanvas config.noOp
         , Attr.style "width" "2.5rem"
@@ -524,32 +525,6 @@ stepSegment config size =
         , Attr.style "justify-content" "center"
         ]
         [ Icon.featherSized 16 (Step.icon size) ]
-
-
-stepName : Language -> Step.StepSize -> String
-stepName lang size =
-    case size of
-        Step.Stud ->
-            I18n.ringStudStep lang
-
-        Step.HalfStud ->
-            I18n.ringHalfStudStep lang
-
-        Step.Bit ->
-            I18n.ringBitStep lang
-
-
-stepTitle : Language -> Step.StepSize -> String
-stepTitle lang size =
-    case size of
-        Step.Stud ->
-            I18n.ringStudStepTip lang
-
-        Step.HalfStud ->
-            I18n.ringHalfStudStepTip lang
-
-        Step.Bit ->
-            I18n.ringBitStepTip lang
 
 
 {-| A 40 px round button. Disabled buttons are dimmed and send nothing.
