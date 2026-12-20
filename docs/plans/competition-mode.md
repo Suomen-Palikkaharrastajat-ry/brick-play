@@ -372,7 +372,7 @@ close codes are as in §3/§13/§14/§15; the points below are choices where the
   (wrangler dev doesn't evict; reconstruction is code-reviewed only), the 3 s alarm flush while sockets stay open
   (flush-on-close and persistence are tested), and the actual purge (hours away).
 
-### Client (§2, §6, §12–§14) — implementation notes
+## WP-B deviations / notes (continued): client (§2, §6, §12–§14)
 - Elm event constructors are `WelcomeEvent`, `JoinedEvent`, `CountsEvent`, `ErrorEvent` (the plain names are
   the payload type aliases); `Seat`, `SeatRemoved`, `Resync`, `SettingsChanged`, `HostOk`, `Status`, `Created`,
   `CreateFailed`, `Unknown` as planned. Main-level competition tests live in `tests/CompetitionTest.elm`
@@ -397,3 +397,8 @@ close codes are as in §3/§13/§14/§15; the points below are choices where the
 - §13/§14: the organizer-code field was never built; the 6-digit verification code (`totp`) is sent only when
   complete, never stored, cleared after `totp_invalid` and after success. `rate_limited` / `quota_exceeded` show
   "Liian monta kisaa juuri nyt, yritä myöhemmin" / "Too many competitions right now, try again later".
+- After WP-A's notes: the client also backs off ≥ 10 s + jitter after 3 connections in a row that never got a
+  `welcome` (a 429-refused upgrade looks like a failed connect); a `welcome` resets it. At most two `join`s go
+  out on one socket (welcome + one name answer); a further name answer reconnects and joins on the fresh
+  socket, so the 3-frame pending cap is never hit. `bad_starter` and `server_misconfigured` have localized
+  messages in the share dialog.

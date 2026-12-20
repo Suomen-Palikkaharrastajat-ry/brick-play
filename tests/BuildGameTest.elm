@@ -564,11 +564,13 @@ shareModalTests =
                     , "Too many competitions right now, try again later."
                     , "Liian monta kisaa juuri nyt, yritä myöhemmin."
                     , "The verification code is not valid. Check it and try again."
+                    , "This starting point cannot be used in a competition: its kit does not add up, or glued parts are turned in a way the competition server does not accept. Try another starting point."
                     ]
                     [ ShareModal.gameErrorText Fi "rate_limited"
                     , ShareModal.gameErrorText En "quota_exceeded"
                     , ShareModal.gameErrorText Fi "quota_exceeded"
                     , ShareModal.gameErrorText En "totp_invalid"
+                    , ShareModal.gameErrorText En "bad_starter"
                     ]
         , test "the error shows in the dialog" <|
             \_ ->

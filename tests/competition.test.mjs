@@ -269,16 +269,44 @@ test('a replaced socket (4001) does not fight back', () => {
   assert.deepEqual(events.at(-1), { type: 'status', state: 'replaced' })
 })
 
-test('reconnect backoff grows from 1 s to at most 15 s', () => {
+test('reconnect backoff: 1 s, 2 s, then at least 10 s with jitter after repeated failed connects', () => {
   const { ws, clock, sockets } = setup()
   const delays = []
-  for (let i = 0; i < 7; i++) {
+  for (let i = 0; i < 6; i++) {
     ws().serverClose(1006)
     delays.push(clock.nextDelay())
     clock.advance(clock.nextDelay())
   }
-  assert.deepEqual(delays, [1000, 2000, 4000, 8000, 15000, 15000, 15000])
-  assert.equal(sockets.length, 8)
+  assert.deepEqual(delays.slice(0, 2), [1000, 2000])
+  for (const d of delays.slice(2)) assert.ok(d >= 10000 && d <= 25000, `delay ${d}`)
+  assert.equal(sockets.length, 7)
+})
+
+test('a welcome resets the backoff; drops after a good session retry quickly', () => {
+  const { ws, clock } = setup()
+  for (let i = 0; i < 4; i++) {
+    ws().serverClose(1006)
+    clock.advance(clock.nextDelay())
+  }
+  ws().open()
+  ws().receive(welcome())
+  ws().serverClose(1006)
+  assert.equal(clock.nextDelay(), 1000)
+})
+
+test('the name flow never sends more than two joins on one socket', () => {
+  const { ws, client, sockets } = setup()
+  ws().open()
+  ws().receive(welcome())
+  ws().receive({ type: 'error', code: 'name_required' })
+  client.setName('A')
+  ws().receive({ type: 'error', code: 'name_required' })
+  client.setName('Aino')
+  assert.equal(sockets[0].types().filter((t) => t === 'join').length, 2)
+  assert.equal(sockets.length, 2)
+  ws().open()
+  ws().receive(welcome())
+  assert.deepEqual(ws().json(), [{ type: 'join', token: sockets[0].json()[0].token, name: 'Aino' }])
 })
 
 test('rate limited close (4029) backs off at least 10 s with jitter', () => {

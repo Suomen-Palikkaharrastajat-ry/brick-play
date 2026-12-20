@@ -585,6 +585,18 @@ gameErrorText lang code =
         ( En, "totp_invalid" ) ->
             "The verification code is not valid. Check it and try again."
 
+        ( Fi, "bad_starter" ) ->
+            "Lähtötilannetta ei voi käyttää kisassa: osien määrät eivät täsmää tai liimatuissa osissa on käännöksiä, joita kisapalvelin ei hyväksy. Kokeile toista lähtötilannetta."
+
+        ( En, "bad_starter" ) ->
+            "This starting point cannot be used in a competition: its kit does not add up, or glued parts are turned in a way the competition server does not accept. Try another starting point."
+
+        ( Fi, "server_misconfigured" ) ->
+            "Kisapalvelimen asetuksissa on virhe. Kerro siitä ylläpidolle."
+
+        ( En, "server_misconfigured" ) ->
+            "The competition server is misconfigured. Please tell the administrators."
+
         ( Fi, "network" ) ->
             "Kisapalvelimeen ei saatu yhteyttä. Yritä uudelleen."
 

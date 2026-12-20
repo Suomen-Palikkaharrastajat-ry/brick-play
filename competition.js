@@ -18,6 +18,13 @@ export const PING_INTERVAL_MS = 25000
 export const RECONNECT_MIN_MS = 1000
 export const RECONNECT_MAX_MS = 15000
 export const RATE_LIMIT_BACKOFF_MS = 10000
+// The server answers an over-limit WebSocket upgrade with HTTP 429, which the
+// browser only sees as a failed connection: after this many connections in a
+// row that never got a `welcome`, wait as long as after a 4029 close.
+export const QUICK_FAILURES_BEFORE_SLOWDOWN = 3
+// A socket may send only 3 frames before it has joined; after two `join`s on
+// one socket, a further name goes out on a fresh connection.
+const MAX_JOINS_PER_SOCKET = 2
 export const MAX_THUMB_CHARS = 60000
 export const MAX_MODEL_CHARS = 40000
 
@@ -152,6 +159,9 @@ export class CompetitionClient {
     this.backoff = RECONNECT_MIN_MS
     this.reconnectTimer = null
     this.pingTimer = null
+    this.failedConnects = 0
+    this.joinsOnSocket = 0
+    this.welcomed = false
 
     // Participant state
     this.joined = false
@@ -230,6 +240,8 @@ export class CompetitionClient {
     }
     this.ws = ws
     this.joined = false
+    this.joinsOnSocket = 0
+    this.welcomed = false
     ws.addEventListener('open', () => {
       if (this.ws !== ws) return
       this.status('open')
@@ -259,10 +271,14 @@ export class CompetitionClient {
         this.status(final)
         return
       }
-      if (e?.code === 4029) {
-        // Rate limited: wait at least 10 s (plus jitter) so a misbehaving
-        // client never hammers the room.
-        this.scheduleReconnect(RATE_LIMIT_BACKOFF_MS + Math.floor(this.random() * RATE_LIMIT_BACKOFF_MS))
+      if (!this.welcomed) this.failedConnects++
+      if (e?.code === 4029 || this.failedConnects >= QUICK_FAILURES_BEFORE_SLOWDOWN) {
+        // Rate limited (a 4029 close, or upgrades refused with HTTP 429 that
+        // look like failed connections): wait at least 10 s plus jitter so a
+        // misbehaving client never hammers the room.
+        this.scheduleReconnect(
+          Math.max(this.backoff, RATE_LIMIT_BACKOFF_MS) + Math.floor(this.random() * RATE_LIMIT_BACKOFF_MS)
+        )
         return
       }
       this.scheduleReconnect()
@@ -304,6 +320,8 @@ export class CompetitionClient {
     switch (msg.type) {
       case 'welcome':
         this.backoff = RECONNECT_MIN_MS
+        this.failedConnects = 0
+        this.welcomed = true
         this.emit(toEvent(msg))
         if (this.role === 'participant') {
           this.sendJoin()
@@ -390,7 +408,7 @@ export class CompetitionClient {
     const msg = { type: 'join', token: this.token }
     const name = storageGet(this.storage, PLAYER_NAME_KEY)
     if (name) msg.name = name
-    this.send(msg)
+    if (this.send(msg)) this.joinsOnSocket++
   }
 
   /** The participant chose a name after `name_required`. */
@@ -398,7 +416,23 @@ export class CompetitionClient {
     const clean = String(name || '').trim()
     if (!clean) return
     storageSet(this.storage, PLAYER_NAME_KEY, clean)
-    if (!this.joined) this.sendJoin()
+    if (this.joined) return
+    if (this.joinsOnSocket >= MAX_JOINS_PER_SOCKET && this.ws) {
+      // Out of pre-join frames on this socket: the next `welcome` joins with
+      // the stored name.
+      const old = this.ws
+      this.ws = null
+      try {
+        old.close(1000)
+      } catch {
+        // ignore
+      }
+      if (this.pingTimer !== null) this.clearInterval(this.pingTimer)
+      this.pingTimer = null
+      this.connect()
+      return
+    }
+    this.sendJoin()
   }
 
   rename(name) {
