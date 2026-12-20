@@ -632,6 +632,28 @@ extendTests =
                     |> Query.fromHtml
                     |> Query.find [ Selector.attribute (attr "presentation-timer") ]
                     |> Query.has [ Selector.text "19:00" ]
+        , test "an extension that arrives after the local end reopens building and re-arms the final push" <|
+            \_ ->
+                let
+                    -- The participant's clock passed the old end (final push
+                    -- sent) just before the server accepted the host's +5.
+                    ended =
+                        seated |> addFirst |> at (endAt + 500)
+
+                    reopened =
+                        ended |> settingsEvent startAt 20 endAt |> at (endAt + 1000)
+
+                    newEnd =
+                        reopened |> at (startAt + 20 * 60000 + 500)
+                in
+                Expect.all
+                    [ \_ -> Expect.equal (Just True) (Maybe.map .finalSent ended.competition)
+                    , \_ -> Expect.equal (Just False) (Maybe.map .finalSent reopened.competition)
+                    , \_ -> Expect.equal 8 (remainingCount (addFirst reopened))
+                    , \_ -> shows False "game-overlay" reopened
+                    , \_ -> Expect.equal (Just True) (Maybe.map .finalSent newEnd.competition)
+                    ]
+                    ()
         , test "limit_reached shows a localized toast" <|
             \_ ->
                 host

@@ -8369,8 +8369,14 @@ competitionTick local model =
                         _ ->
                             False
 
+                -- Back to building after the final push: the host's "+5 min"
+                -- reached us after our clock had already passed the old end.
+                -- The new end needs its own final push.
                 seen =
-                    { c | sawBuilding = c.sawBuilding || (building && c.status == Competition.Seated) }
+                    { c
+                        | sawBuilding = c.sawBuilding || (building && c.status == Competition.Seated)
+                        , finalSent = c.finalSent && not building
+                    }
             in
             if
                 c.role
