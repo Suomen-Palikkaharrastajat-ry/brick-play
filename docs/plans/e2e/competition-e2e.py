@@ -1,0 +1,182 @@
+import json, re, sys, time, base64, zlib, datetime
+from playwright.sync_api import sync_playwright
+BASE = "http://localhost:5175/"
+OUT = __import__("os").path.dirname(__import__("os").path.abspath(__file__)) + "/"
+fx = json.load(open(OUT + "../../../tests/fixtures/competition-payloads.json"))
+pl = {p["name"]: p for p in fx["payloads"]}
+raw = base64.b64decode(pl["set-base"]["b64"])
+co = zlib.compressobj(9, zlib.DEFLATED, -15)  # raw deflate like fflate deflateSync
+comp = co.compress(raw) + co.flush()
+HASH = "#b/" + base64.urlsafe_b64encode(comp).decode().rstrip("=")
+log = []
+def L(*a):
+    s = " ".join(str(x) for x in a); print(s, flush=True); log.append(s)
+results = {}
+def check(name, cond, extra=""):
+    results[name] = bool(cond); L(("PASS" if cond else "FAIL"), name, extra)
+
+INIT = """
+(() => { const O = window.WebSocket; window.__frames = [];
+  window.__sent = [];
+  window.WebSocket = function(u, p){ const ws = new O(u, p); window.__ws = ws;
+    const os = ws.send.bind(ws); ws.send = d => { if (d!=='ping') window.__sent.push(String(d).slice(0,40)); return os(d); };
+    ws.addEventListener('message', e => { if (typeof e.data==='string' && e.data!=='pong') window.__frames.push(e.data.slice(0,300)); });
+    return ws; };
+  window.WebSocket.prototype = O.prototype; Object.assign(window.WebSocket, {OPEN:1,CLOSED:3,CONNECTING:0,CLOSING:2}); })();
+"""
+with sync_playwright() as p:
+    b = p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage","--use-gl=swiftshader","--enable-unsafe-swiftshader","--ignore-gpu-blocklist"])
+    def ctx(name):
+        c = b.new_context(viewport={"width":1280,"height":800}, locale="fi-FI")
+        c.add_init_script(INIT)
+        pg = c.new_page()
+        pg.on("pageerror", lambda e: L(f"[{name}] pageerror", e))
+        pg.on("console", lambda m: m.type=="error" and L(f"[{name}] console.error", m.text[:200]))
+        return c, pg
+    def frames(pg): return [json.loads(f) if f.startswith("{") else f for f in pg.evaluate("window.__frames")] if True else []
+    def types(pg):
+        out=[]
+        for f in pg.evaluate("window.__frames"):
+            try: out.append(json.loads(f+"" ) .get("type"))
+            except Exception: out.append(re.findall(r'"type":"(\w+)"', f)[:1] and re.findall(r'"type":"(\w+)"', f)[0] + ":" + (re.findall(r'"code":"(\w+)"', f) or [""])[0])
+        return out
+    def errs(pg):
+        return [ (re.findall(r'"code":"(\w+)"', f) or ["?"])[0] + "/" + (re.findall(r'"reason":"(\w+)"', f) or [""])[0] for f in pg.evaluate("window.__frames") if '"type":"error"' in f]
+
+    # ---- host creates
+    hc, host = ctx("host")
+    host.goto(BASE + HASH); host.wait_for_timeout(4000)
+    host.get_by_role("button", name=re.compile("Jaa|Share")).first.click()
+    host.wait_for_selector('[data-testid="share-kind-game"]'); host.click('[data-testid="share-kind-game"]')
+    host.wait_for_selector('[data-testid="game-settings"]')
+    bases = host.eval_on_selector_all('[data-testid="game-base"] option', "os=>os.map(o=>o.value)")
+    L("bases", bases)
+    if "partial" in bases: host.select_option('[data-testid="game-base"]', "partial")
+    host.fill('[data-testid="game-max-participants"]', "2")
+    start = datetime.datetime.now() + datetime.timedelta(minutes=2)
+    host.fill('[data-testid="game-start-time"]', start.strftime("%H:%M"))
+    host.fill('[data-testid="game-build-minutes"]', "3")
+    host.wait_for_timeout(300)
+    host.screenshot(path=OUT+"01-share-dialog-settings.png")
+    host.click('[data-testid="game-create"]')
+    host.wait_for_selector('[data-testid="game-show-host-link"]', timeout=15000)
+    host.screenshot(path=OUT+"02-share-dialog-created.png")
+    urls = host.eval_on_selector_all("input", "is=>is.map(i=>i.value)")
+    hostlink_visible = any("/host/" in u for u in urls)
+    check("host link collapsed by default", not hostlink_visible)
+    host.click('[data-testid="game-show-host-link"]'); host.wait_for_timeout(300)
+    urls = host.eval_on_selector_all("input", "is=>is.map(i=>i.value)")
+    L("urls", urls)
+    hosturl = [u for u in urls if "/host/" in u][0]
+    room = re.search(r"#/game/(\w+)/host", hosturl).group(1)
+    part_url = BASE + "#/game/" + room
+    # open host view
+    host.screenshot(path=OUT+"02b-host-link-revealed.png")
+    host = hc.new_page(); host.on("pageerror", lambda e: L("[host] pageerror", e))
+    host.goto(hosturl); host.wait_for_timeout(3000)
+    check("host url rewritten to watch", host.url.endswith("/watch"), host.url)
+    host.wait_for_selector('[data-testid="start-now"]', timeout=10000)
+    check("host_ok -> host controls", True)
+
+    # ---- participants
+    parts = []
+    for i, nm in enumerate(["Aino", "Eetu", "Kolmas"]):
+        c, pg = ctx("p%d"%(i+1))
+        pg.goto(part_url + "/b/IGNORED"); 
+        pg.wait_for_selector('[data-testid="name-input"]', timeout=15000)
+        pg.fill('[data-testid="name-input"]', nm); pg.click('[data-testid="name-submit"]')
+        pg.wait_for_timeout(2500)
+        parts.append((c, pg))
+    p1, p2, p3 = parts[0][1], parts[1][1], parts[2][1]
+    t3 = p3.inner_text('[data-testid="game-overlay"]') if p3.locator('[data-testid="game-overlay"]').count() else ""
+    check("third participant gets full", "full" in errs(p3) or "täynnä" in t3.lower(), f"{errs(p3)} {t3!r}")
+    p3.screenshot(path=OUT+"03-third-full.png")
+    check("p1 waiting locked", p1.locator('[data-testid="game-overlay"]').count() > 0)
+    # clicking dock while waiting does nothing
+    before = len([f for f in p1.evaluate("window.__frames")])
+    sent = p1.evaluate("0")
+    host.click('[data-testid="start-now"]'); host.wait_for_timeout(2500)
+    check("start_now -> end-now button", host.locator('[data-testid="end-now"]').count() == 1)
+    # place parts
+    for pg in (p1, p2):
+        btns = pg.locator('[aria-label^="Lisää"], [aria-label^="Add "]')
+        L("dock buttons", btns.count())
+        for k in range(min(2, btns.count())):
+            btns.nth(k).click(); pg.wait_for_timeout(700)
+    p1.wait_for_timeout(5000)
+    for pg,n in ((p1,"p1"),(p2,"p2")):
+        L(n, "save-state", pg.get_attribute('[data-testid="save-state"]', "data-saved") if pg.locator('[data-testid="save-state"]').count() else None, "errors", errs(pg))
+    check("p1 saved after accepted", p1.get_attribute('[data-testid="save-state"]', "data-saved") == "true")
+    p1.screenshot(path=OUT+"04-participant-building.png")
+
+    # ---- late spectator
+    sc, spec = ctx("spec")
+    spec.goto(BASE + "#/game/" + room + "/watch"); spec.wait_for_timeout(4000)
+    cards = spec.locator('[data-testid="competition-card"]')
+    check("late spectator sees 2 cards", cards.count() == 2, cards.count())
+    thumbs = spec.eval_on_selector_all('[data-testid="competition-card"] img', "is=>is.map(i=>i.src.slice(0,30))")
+    L("thumbs", thumbs)
+    # more edits -> spectator updates
+    btns = p2.locator('[aria-label^="Lisää"], [aria-label^="Add "]')
+    btns.nth(min(2, btns.count()-1)).click(); p2.wait_for_timeout(4000)
+    sframes = [f for f in spec.evaluate("window.__frames") if '"type":"seat"' in f]
+    check("spectator receives live seat updates", len(sframes) >= 3, len(sframes))
+    spec.wait_for_timeout(12000)
+    thumbs = spec.eval_on_selector_all('[data-testid="competition-card"] img', "is=>is.map(i=>i.src.slice(0,30))")
+    check("spectator has thumbnails", sum(1 for t in thumbs if t.startswith("data:image/")) >= 1, thumbs)
+    spec.screenshot(path=OUT+"05-spectator-grid-building.png")
+
+    # ---- devtools over-kit model
+    over = pl["set-one-too-many"]["b64"]
+    p1.wait_for_timeout(2500)
+    p1.evaluate("b => window.__ws.send(JSON.stringify({type:'model', b}))", over)
+    p1.wait_for_timeout(2500)
+    e1 = errs(p1); L("p1 errors after over-kit", e1)
+    check("over-kit rejected", any(e.startswith("rejected_build") for e in e1))
+    check("resync received", any('"type":"resync"' in f for f in p1.evaluate("window.__frames")))
+    toast = p1.locator("text=palautettiin").count()
+    check("resync toast", toast > 0)
+    p1.screenshot(path=OUT+"06-participant-resync.png")
+    # paste / group blocked: Ctrl+C Ctrl+V
+    p1.keyboard.press("Control+a"); p1.keyboard.press("Control+c"); p1.keyboard.press("Control+v"); p1.wait_for_timeout(3500)
+    check("no rejection after paste attempt", sum(1 for e in errs(p1) if e.startswith("rejected")) == 1, errs(p1))
+
+    # ---- kick p2
+    host.wait_for_timeout(1000)
+    host.locator('[data-testid="competition-card"][data-seat="2"] [data-testid="kick-seat-btn"]').click()
+    host.click('[data-testid="kick-confirm-btn"]'); host.wait_for_timeout(2500)
+    check("p2 kicked overlay", "kicked/" in errs(p2) and p2.locator('[data-testid="game-overlay"]').count() > 0, errs(p2))
+    check("host grid has 1 card after kick", host.locator('[data-testid="competition-card"]').count() == 1)
+    p2.screenshot(path=OUT+"07-kicked.png")
+    # p3 reload now gets the freed seat
+    p3.reload(); p3.wait_for_timeout(4000)
+    if p3.locator('[data-testid="name-submit"]').count():
+        p3.click('[data-testid="name-submit"]'); p3.wait_for_timeout(2500)
+    check("p3 joins freed seat", any('"type":"joined"' in f for f in p3.evaluate("window.__frames")), errs(p3))
+
+    # ---- end now
+    host.click('[data-testid="end-now"]'); host.wait_for_timeout(4000)
+    n_before = sum(1 for x in p1.evaluate("window.__sent") if '"model"' in x)
+    btns = p1.locator('[aria-label^="Lisää"], [aria-label^="Add "]')
+    if btns.count(): btns.first.click(force=True)
+    p1.wait_for_timeout(4000)
+    n_after = sum(1 for x in p1.evaluate("window.__sent") if '"model"' in x)
+    check("p1 locked after end (no model sent)", n_after == n_before, (n_before, n_after))
+    ov = p1.inner_text('[data-testid="game-overlay"]') if p1.locator('[data-testid="game-overlay"]').count() else ""
+    L("p1 overlay after end", repr(ov))
+    check("final saved overlay", "tallennettu" in ov.lower(), ov)
+    p1.screenshot(path=OUT+"08-participant-ended.png")
+    sp_bricks = spec.eval_on_selector_all('[data-testid="competition-card"]', "cs=>cs.map(c=>c.innerText.replace(/\\s+/g,' '))")
+    # reload spectator after end
+    spec.reload(); spec.wait_for_timeout(4000)
+    after = spec.eval_on_selector_all('[data-testid="competition-card"]', "cs=>cs.map(c=>c.innerText.replace(/\\s+/g,' '))")
+    L("spectator before/after reload", sp_bricks, after)
+    check("spectator after reload still sees builds", len(after) >= 1 and sum(1 for t in spec.eval_on_selector_all('[data-testid="competition-card"] img', "is=>is.map(i=>i.src.slice(0,11))") if t=="data:image/")>=1)
+    spec.screenshot(path=OUT+"09-spectator-after-end-reload.png")
+    spec.click('[data-testid="presentation-toggle"]'); spec.wait_for_timeout(1500)
+    spec.screenshot(path=OUT+"10-presentation.png")
+    # inspect a card
+    spec.click('[data-testid="presentation-toggle"]') if spec.locator('[data-testid="presentation-toggle"]').count() else None
+
+    b.close()
+L("SUMMARY", sum(results.values()), "/", len(results))

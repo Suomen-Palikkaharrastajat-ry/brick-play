@@ -1,0 +1,77 @@
+# Competition mode — code review and end-to-end test
+
+Scope:
+- brick-play `claude/share-game` (`git diff main...HEAD`): `competition.js`, `main.js`, `src/BuildGame.elm`, `src/Competition.elm`, the competition parts of `src/Main.elm`, `src/ShareModal.elm`, `src/Ports.elm`, the tests, the fixture generator and the fixtures.
+- notes `claude/competition-room` (`git diff main...HEAD -- signaling`), reviewed at `54b5aa6`, which includes the §17 changes.
+
+Everything below was checked against the code, not against the implementers' notes. Line numbers refer to the reviewed commits (notes `54b5aa6`, brick-play `8431add`) unless the finding is marked fixed.
+
+## Findings
+
+| # | Severity | Finding | Evidence | Status |
+|---|----------|---------|----------|--------|
+| 1 | **blocker** | **Rooms could be created without passing the create gates.** The public route `/competition/:id` forwarded every method to the room object. `CompetitionRoom.fetch` creates the room on any `POST`. So `POST /competition/ANYID` with a create body skipped the TOTP gate, the per-IP create limit and the global quota, and took `createdBy` from the client. This was reproduced against `wrangler dev`: `POST /competition/BYPASS1` → `201`. | notes `src/index.ts:223-239` (forwards `request` unchanged); `src/competition-room.ts:236` (`if (request.method === "POST") return this.create(...)`) | **fixed** in notes `5b2c721`. The room route now answers `405` to anything but `GET`. The room creates only when the Worker's internal `X-Competition-Create` header is present, and the Worker sets that header only on its own `/competition/create` path. New integration test "2b": `POST` → `405` (with and without the header), and the room doesn't exist afterwards. After the fix, the e2e curl got `405`. |
+| 2 | **major** | **Accepted builds could be lost when the object hibernates.** With §17's `FLUSH_DELAY_MS = 10000`, `scheduleFlush` set a storage **alarm** 10 s ahead. The dirty map exists only in memory. An object with only hibernatable sockets and nothing pending becomes eligible to hibernate after about 10 s idle, which discards memory, and a stored alarm doesn't keep it awake. A participant who builds and then pauses could have an acknowledged (`accepted`) build silently replaced by an older one when the alarm wakes a freshly constructed object. Each cycle was also a billed `setAlarm`. | notes `src/competition-room.ts:223-227` (`scheduleFlush` → `rearm` → `setAlarm`) | **fixed** in notes `fc84b64`. The flush now runs from an in-memory `setTimeout` (FLUSH_DELAY_MS). The pending timer keeps the object from hibernating until the write, and there are no alarm writes per cycle. The alarm stays for the end + grace flush and the purge. The synchronous flushes (end_now, participant close, alarm) are unchanged. `wrangler dev` doesn't hibernate, so this is code-reviewed and covered by the existing persistence tests, not by a hibernation test. The README was updated. |
+| 3 | minor | The client's save state can stay "Tallennetaan…" (saving) for good if a model reaches the server just before `startAt` by server time. The client pushes only when its own offset clock says Building, but the server ignores pre-start models **without a reply**. `inflight` keeps a stale entry, so every later `accepted` shifts the wrong one and `saved` never becomes true. The final overlay would then say "may not have been saved". This needs a clock-offset error at the very first edit, so it's unlikely. | brick-play `competition.js:367-376` (`inflight.shift()` per `accepted`); notes `competition-room.ts:625` (silent return) | open. Simplest fix: the server answers a pre-start model with `error invalid_state` (or `accepted` with the starter), or `accepted` echoes a client sequence number. Either is a small protocol change on both sides. |
+| 4 | minor | `throttled` doesn't say which frame it throttled. The client guesses from `lastFrameType`. If a thumb is throttled while a model was sent after it, the model's `inflight` entry is dropped and the model is resent. This self-heals: the server answers the identical resend with `accepted`. In practice it only happens when the 15 s client thumb pacing and the 10 s server floor disagree after a reconnect. | `competition.js:423` | open (harmless). Fix: add `frame: "model"\|"thumb"` to `throttled`. |
+| 5 | minor | Accessibility: the name input had no accessible name (only a placeholder-less heading nearby), and the participant overlays (waiting / full / ended / kicked / replaced / time's up) weren't announced. | `src/Main.elm` name prompt input, `overlayCard` | **fixed** in brick-play `85a2a96`: `aria-labelledby="name-prompt-title"` on the input, and `role="status" aria-live="polite"` on the overlay. Tests were added in `CompetitionTest.elm`. |
+| 6 | minor | The TOTP lockout lives only in the quota object's memory. A quota object with no sockets is evicted after roughly a minute or two idle, so an attacker who spaces guesses a few minutes apart is never locked out. That gives tens of guesses per hour per IP instead of 5, still behind the 5/min edge limit. The plan accepts "eviction resets them". The resulting bound is ≈ 3·10⁻⁶·k per guess, so the risk is low, but the "5/h" in the README overstates it. | notes `src/competition-quota.ts:72-95` | open (accepted by plan §14). An option is to persist the counter for locked keys only, which costs one row per lockout, not per guess. |
+| 7 | note | Thumbnails: the server validates `^data:image/(webp\|jpeg);base64,[A-Za-z0-9+/]+={0,2}$` and ≤ 60000 chars. Elm sets them as the `src` property. There is no XSS path. Names are stripped of Cc/Cf/Zl/Zp, capped at 24 code points and rendered as Elm text. | `competition-logic.ts` `THUMB_RE`, `sanitizeName` | ok |
+| 8 | note | Checked and correct: <ul><li>protocol fields between the worker, `competition.js` and `BuildGame.eventDecoder` (welcome/joined/resync/settings/seat/seat_removed/counts/host_ok/accepted/error; partial `seat` merge);</li><li>the close-code reactions;</li><li>the join decision order;</li><li>the per-seat throttle floors;</li><li>the end + 5 s grace;</li><li>the 4001 replace handling (closed set, so no spurious offline);</li><li>the kick fan-out;</li><li>constant-time host key compare and SHA-256 at rest;</li><li>the constructor rebuild from SQLite without writes for unknown rooms;</li><li>purge (`deleteAlarm` → `deleteAll`);</li><li>the Elm guards: `blockedInSetCompetition`, the `setCompetitionGuard` safety net, `competitionLocked` in `runCore`/`placePart`/`StudioMsg`;</li><li>the final push once on the Building → Finished tick;</li><li>the starter preparation (transitive glue, exploded loose groups);</li><li>the empty-kit create guard;</li><li>the collapsed host link.</li></ul> | — | ok |
+
+## End-to-end (real stack)
+
+Setup:
+- `wrangler dev --port 8787 --ip 0.0.0.0 --var ALLOWED_ORIGINS:"http://localhost:5175 http://127.0.0.1:5175"`, without TOTP seeds. The TOTP gate is covered by `test-competition.ts` §16/16b.
+- `VITE_SIGNALING_URL=http://127.0.0.1:8787 make dev WATCH_PORT=5175`.
+- Headless Chromium (SwiftShader). Five isolated browser contexts: host, three participants, one spectator.
+- The script is `docs/plans/e2e/competition-e2e.py`. It patches `WebSocket` only to record frames and to send the devtools-style model.
+
+Scenario:
+1. The host opens a Puzzle board (fixture `set-base` as `#b/…`).
+2. In the share dialog: Kisa, max 2, start about 2 min ahead, 3 min building. Create.
+3. The host link is collapsed. Revealed, it opens the host view, which rewrites to `/watch` and gets the host controls on `host_ok`.
+
+Results: **20/20 checks passed after the fixes** (also 20/20 before; the bugs above were not on that path).
+
+| Check | Result |
+|-------|--------|
+| Host link collapsed by default; host URL → `/watch`; host controls after `host_ok` | pass |
+| Participants 1 and 2 (`#/game/ROOM/b/IGNORED`) are prompted for a name and seated. Participant 3 gets "Kisa on täynnä" (`03-third-full.png`) | pass |
+| Locked while waiting; host **Start now** → building, End-now button shown | pass |
+| Dock placements accepted; the pill shows "Tallennettu" (saved) (`04-participant-building.png`) | pass |
+| A late spectator sees both seats with live `seat` updates and WebP thumbnails (`05-spectator-grid-building.png`) | pass |
+| An over-kit model (`set-one-too-many`) sent on the socket → `rejected_build/kit_exceeded` + `resync` + the toast (`06-participant-resync.png`) | pass |
+| Ctrl+A/C/V in a set competition sends nothing rejectable (still exactly one rejection) | pass |
+| Host **kick** seat 2 → kicked overlay; the grid drops the card; participant 3 reloads and takes the freed seat | pass |
+| Host **End now** → no further `model` frames from participant 1 after clicking the dock (4 → 4). Overlay "Aika loppui! Rakennelmasi on tallennettu." (`08-participant-ended.png`) | pass |
+| Spectator reload after the end still shows both builds and thumbnails; presentation mode (`10-presentation.png`) | pass |
+| `POST /competition/BYPASS2` after the fix → `405` | pass |
+
+Screenshots (`docs/plans/e2e/`):
+- `02-share-dialog-created.png`
+- `03-third-full.png`
+- `04-participant-building.png`
+- `05-spectator-grid-building.png`
+- `06-participant-resync.png`
+- `08-participant-ended.png`
+- `10-presentation.png`
+
+Not exercised end to end:
+- Wi-Fi drop / reconnect;
+- a second tab of the same seat (4001; covered by integration tests);
+- Safari/iPad JPEG thumbnails (unit-tested only);
+- the TOTP field in the UI;
+- hibernation/eviction (not simulated by `wrangler dev`);
+- the waiting → building transition by clock (Start now was used).
+
+## Tests
+- brick-play `devenv shell -- make test`:
+  - fixture check, elm-format, elm-review clean;
+  - elm-test **569 passed**;
+  - node tests **139 passed**.
+- notes/signaling `npm test`:
+  - unit **50 passed**;
+  - competition integration **150 checks passed** (3 new);
+  - phase 2 **49 passed**.
+- `cmp` of the two fixture copies: identical (untouched).
