@@ -3,6 +3,7 @@ module Competition exposing
     , init, serverNow, phase, participantLocked
     , mergeSeat, removeSeat, sortedSeats
     , participantUrl
+    , extendMinutes, Extend(..), extendState, extendedBy
     )
 
 {-| The client state of one competition ("Kisa", see `BuildGame` and
@@ -13,6 +14,7 @@ schedule and clock offset, the participant's seat, and the seats spectators see.
 @docs init, serverNow, phase, participantLocked
 @docs mergeSeat, removeSeat, sortedSeats
 @docs participantUrl
+@docs extendMinutes, Extend, extendState, extendedBy
 
 -}
 
@@ -204,3 +206,66 @@ participantUrl baseUrl competition =
     )
         ++ "#/game/"
         ++ competition.room
+
+
+
+-- ── Host "+5 min" (phase 2 F5) ────────────────────────────────────────────────
+
+
+{-| How many minutes the host's "+5 min" button adds (`extend`).
+-}
+extendMinutes : Int
+extendMinutes =
+    5
+
+
+{-| The host's "+5 min" button: hidden (not the host, or not building),
+shown, or shown disabled because the building time would pass the
+120-minute cap (`BuildGame.maxBuildMinutes`).
+-}
+type Extend
+    = ExtendHidden
+    | ExtendEnabled
+    | ExtendAtLimit
+
+
+{-| The "+5 min" button at a local time.
+-}
+extendState : Int -> Competition -> Extend
+extendState localNow competition =
+    case ( competition.role, phase localNow competition, competition.schedule ) of
+        ( Host, Just (BuildGame.Building _), Just schedule ) ->
+            if schedule.buildMinutes + extendMinutes > BuildGame.maxBuildMinutes then
+                ExtendAtLimit
+
+            else
+                ExtendEnabled
+
+        _ ->
+            ExtendHidden
+
+
+{-| The minutes a new schedule added to the building time, when it is an
+`extend` (same start, more minutes, still building at the server's `now`):
+everyone gets the "+5 min" toast.
+-}
+extendedBy : BuildGame.Schedule -> Int -> Competition -> Maybe Int
+extendedBy next serverTime competition =
+    case competition.schedule of
+        Just previous ->
+            if
+                next.startAt
+                    == previous.startAt
+                    && next.buildMinutes
+                    > previous.buildMinutes
+                    && next.endAt
+                    > previous.endAt
+                    && BuildGame.isBuilding serverTime next
+            then
+                Just (next.buildMinutes - previous.buildMinutes)
+
+            else
+                Nothing
+
+        Nothing ->
+            Nothing

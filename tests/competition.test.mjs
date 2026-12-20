@@ -654,6 +654,34 @@ test('spectator spectates on welcome and authenticates as host with a key', () =
   ])
 })
 
+test('host extend sends {type: extend, minutes}; out-of-range minutes are not sent', () => {
+  const { ws, client } = setup({ role: 'spectator', hostKey: 'H'.repeat(32) })
+  ws().open()
+  ws().receive(welcome())
+  ws().sent.length = 0
+  assert.equal(client.extend(5), true)
+  assert.equal(client.extend(0), false)
+  assert.equal(client.extend(11), false)
+  assert.equal(client.extend('x'), false)
+  client.extend(10)
+  assert.deepEqual(ws().json(), [
+    { type: 'extend', minutes: 5 },
+    { type: 'extend', minutes: 10 },
+  ])
+})
+
+test('settings after extend and the limit_reached error reach Elm verbatim', () => {
+  const { ws, events } = setup({ role: 'spectator', hostKey: 'H'.repeat(32) })
+  ws().open()
+  ws().receive(welcome())
+  const settings = { maxParticipants: 2, startAt: 0, endAt: 9_300_000, buildMinutes: 20 }
+  ws().receive({ type: 'settings', now: 1_000_500, settings })
+  ws().receive({ type: 'error', code: 'limit_reached', message: 'max 120 minutes' })
+  assert.deepEqual(events.at(-2), { type: 'settings', now: 1_000_500, settings })
+  assert.equal(events.at(-1).type, 'error')
+  assert.equal(events.at(-1).code, 'limit_reached')
+})
+
 test('spectator without a key only spectates; seats arrive with bytes', () => {
   const { ws, events, client } = setup({ role: 'spectator' })
   ws().open()

@@ -523,6 +523,9 @@ runtime.app?.ports?.competitionCommand?.subscribe((command) => {
     case 'endNow':
       competition?.endNow()
       break
+    case 'extend':
+      competition?.extend(command.minutes)
+      break
     case 'fullscreen':
       try {
         if (command.on && !document.fullscreenElement) document.documentElement.requestFullscreen?.()?.catch?.(() => {})

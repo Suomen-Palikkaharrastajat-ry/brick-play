@@ -501,6 +501,7 @@ type Msg
     | ConfirmKick (Maybe Int)
     | StartNow
     | EndNow
+    | ExtendTime
     | TogglePresentation
     | ExitPresentation
     | InspectSeat (Maybe Int)
@@ -3397,6 +3398,18 @@ step msg model =
 
         EndNow ->
             ( model, competitionCommand "endNow" [] )
+
+        ExtendTime ->
+            case model.competition of
+                Just c ->
+                    if Competition.extendState model.nowMillis c == Competition.ExtendEnabled then
+                        ( model, competitionCommand "extend" [ ( "minutes", Encode.int Competition.extendMinutes ) ] )
+
+                    else
+                        ( model, Cmd.none )
+
+                Nothing ->
+                    ( model, Cmd.none )
 
         TogglePresentation ->
             let
@@ -8090,7 +8103,20 @@ competitionRoomEvent event c model =
             ( toasted, Cmd.batch [ boardCmd, toastCmd ] )
 
         BuildGame.SettingsChanged changed ->
-            ( set { c | schedule = Just changed.schedule }, syncClock changed.now )
+            let
+                updated =
+                    set { c | schedule = Just changed.schedule }
+            in
+            case Competition.extendedBy changed.schedule changed.now c of
+                Just minutes ->
+                    let
+                        ( toasted, toastCmd ) =
+                            showToast (extendedText model.language minutes) updated
+                    in
+                    ( toasted, Cmd.batch [ syncClock changed.now, toastCmd ] )
+
+                Nothing ->
+                    ( updated, syncClock changed.now )
 
         BuildGame.Seat seatUpdate ->
             let
@@ -8173,6 +8199,32 @@ competitionRoomEvent event c model =
 
                 "not_found" ->
                     ( set { c | status = Competition.NotFound }, Cmd.none )
+
+                "limit_reached" ->
+                    showToast
+                        (case model.language of
+                            Fi ->
+                                "Enimmäisaika " ++ String.fromInt BuildGame.maxBuildMinutes ++ " min täynnä"
+
+                            En ->
+                                String.fromInt BuildGame.maxBuildMinutes ++ "-minute limit reached"
+                        )
+                        model
+
+                "invalid_state" ->
+                    if Competition.phase model.nowMillis c == Just BuildGame.Finished then
+                        showToast
+                            (case model.language of
+                                Fi ->
+                                    "Aika ehti loppua"
+
+                                En ->
+                                    "Time already ran out"
+                            )
+                            model
+
+                    else
+                        ( model, Cmd.none )
 
                 "forbidden" ->
                     showToast
@@ -8776,31 +8828,119 @@ competitionHostActions model c =
             gridButton "start-now" FeatherIcons.play (t "Aloita nyt" "Start now") StartNow
 
         Just (BuildGame.Building _) ->
-            gridButton "end-now" FeatherIcons.square (t "Lopeta nyt" "End now") EndNow
+            span [ Attr.style "display" "inline-flex", Attr.style "gap" "8px" ]
+                [ competitionExtendButton model c
+                , gridButton "end-now" FeatherIcons.square (t "Lopeta nyt" "End now") EndNow
+                ]
 
         _ ->
             text ""
 
 
+{-| The host's "+5 min" button while building; disabled with a hint at the
+120-minute cap.
+-}
+competitionExtendButton : Model -> Competition -> Html Msg
+competitionExtendButton model c =
+    let
+        label =
+            "+" ++ String.fromInt Competition.extendMinutes ++ " min"
+    in
+    case Competition.extendState model.nowMillis c of
+        Competition.ExtendEnabled ->
+            gridButtonWith [ Attr.title (extendedText model.language Competition.extendMinutes) ] "extend-time" FeatherIcons.plusCircle label (Just ExtendTime)
+
+        Competition.ExtendAtLimit ->
+            gridButtonWith
+                [ Attr.title
+                    (case model.language of
+                        Fi ->
+                            "Enimmäisaika " ++ String.fromInt BuildGame.maxBuildMinutes ++ " min täynnä"
+
+                        En ->
+                            String.fromInt BuildGame.maxBuildMinutes ++ "-minute limit reached"
+                    )
+                ]
+                "extend-time"
+                FeatherIcons.plusCircle
+                label
+                Nothing
+
+        Competition.ExtendHidden ->
+            text ""
+
+
+extendedText : Language -> Int -> String
+extendedText lang minutes =
+    case lang of
+        Fi ->
+            "Lisäaikaa " ++ String.fromInt minutes ++ " minuuttia!"
+
+        En ->
+            String.fromInt minutes
+                ++ (if minutes == 1 then
+                        " more minute!"
+
+                    else
+                        " more minutes!"
+                   )
+
+
 gridButton : String -> FeatherIcons.Icon -> String -> Msg -> Html Msg
 gridButton testId icon label msg =
+    gridButtonWith [] testId icon label (Just msg)
+
+
+{-| A header button; `Nothing` renders it disabled.
+-}
+gridButtonWith : List (Html.Attribute Msg) -> String -> FeatherIcons.Icon -> String -> Maybe Msg -> Html Msg
+gridButtonWith extra testId icon label maybeMsg =
+    let
+        enabled =
+            case maybeMsg of
+                Just _ ->
+                    True
+
+                Nothing ->
+                    False
+    in
     button
-        [ Attr.type_ "button"
-        , Attr.attribute "data-testid" testId
-        , onClick msg
-        , Attr.style "display" "inline-flex"
-        , Attr.style "align-items" "center"
-        , Attr.style "gap" "6px"
-        , Attr.style "min-height" "36px"
-        , Attr.style "padding" "6px 12px"
-        , Attr.style "border-radius" "6px"
-        , Attr.style "border" "1px solid rgba(255, 255, 255, 0.25)"
-        , Attr.style "background" "rgba(255, 255, 255, 0.08)"
-        , Attr.style "color" "var(--color-text-on-dark)"
-        , Attr.style "font-size" "13px"
-        , Attr.style "font-weight" "600"
-        , Attr.style "cursor" "pointer"
-        ]
+        ([ Attr.type_ "button"
+         , Attr.attribute "data-testid" testId
+         , case maybeMsg of
+            Just msg ->
+                onClick msg
+
+            Nothing ->
+                Attr.disabled True
+         , Attr.style "opacity"
+            (if enabled then
+                "1"
+
+             else
+                "0.5"
+            )
+         , Attr.style "cursor"
+            (if enabled then
+                "pointer"
+
+             else
+                "not-allowed"
+            )
+         , Attr.style "display" "inline-flex"
+         , Attr.style "align-items" "center"
+         , Attr.style "gap" "6px"
+         , Attr.style "min-height" "36px"
+         , Attr.style "padding" "6px 12px"
+         , Attr.style "border-radius" "6px"
+         , Attr.style "border" "1px solid rgba(255, 255, 255, 0.25)"
+         , Attr.style "background" "rgba(255, 255, 255, 0.08)"
+         , Attr.style "color" "var(--color-text-on-dark)"
+         , Attr.style "font-size" "13px"
+         , Attr.style "font-weight" "600"
+         ]
+            ++ extra
+        )
         [ icon |> FeatherIcons.withSize 16 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ], text label ]
 
 
@@ -9070,6 +9210,8 @@ viewPresentation model c =
 
               else
                 text ""
+            , -- The host presenting from their own device can still add time.
+              competitionExtendButton model c
             , button
                 [ Attr.type_ "button"
                 , Attr.attribute "data-testid" "presentation-toggle"

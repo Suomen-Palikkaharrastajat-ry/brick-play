@@ -29,6 +29,7 @@ suite =
         [ participantTests
         , setEditingTests
         , spectatorTests
+        , extendTests
         ]
 
 
@@ -518,6 +519,132 @@ spectatorTests =
                             >> Query.has [ Selector.text "Time's up" ]
                         , Query.hasNot [ Selector.attribute (attr "presentation-phase") ]
                         ]
+        ]
+
+
+host : Model
+host =
+    spectator |> send [ ( "type", Encode.string "host_ok" ) ]
+
+
+settingsEvent : Int -> Int -> Int -> Model -> Model
+settingsEvent start minutes now =
+    send
+        [ ( "type", Encode.string "settings" )
+        , ( "now", Encode.int now )
+        , ( "settings"
+          , Encode.object
+                [ ( "maxParticipants", Encode.int 2 )
+                , ( "startAt", Encode.int start )
+                , ( "endAt", Encode.int (start + minutes * 60000) )
+                , ( "buildMinutes", Encode.int minutes )
+                ]
+          )
+        ]
+
+
+{-| Whether the view has an element with this test id.
+-}
+shows : Bool -> String -> Model -> Expect.Expectation
+shows expected testId model =
+    view model
+        |> Query.fromHtml
+        |> (if expected then
+                Query.has [ Selector.attribute (attr testId) ]
+
+            else
+                Query.hasNot [ Selector.attribute (attr testId) ]
+           )
+
+
+extendTests : Test
+extendTests =
+    describe "+5 min (phase 2 F5)"
+        [ test "only the host sees it, and only while building" <|
+            \_ ->
+                Expect.all
+                    [ \_ -> shows False "extend-time" (spectator |> at (startAt + 60000))
+                    , \_ -> shows False "extend-time" (host |> at (startAt - 60000))
+                    , \_ -> shows True "extend-time" (host |> at (startAt + 60000))
+                    , \_ -> shows False "extend-time" (host |> at (endAt + 1000))
+                    , \_ -> shows False "extend-time" (seated |> at (startAt + 60000))
+                    ]
+                    ()
+        , test "the host's presentation keeps the button; a spectator's doesn't" <|
+            \_ ->
+                let
+                    presenting m =
+                        m |> at (startAt + 60000) |> update TogglePresentation |> Tuple.first
+                in
+                Expect.all
+                    [ \_ -> shows True "extend-time" (presenting host)
+                    , \_ -> shows False "extend-time" (presenting spectator)
+                    ]
+                    ()
+        , test "enabled below the cap" <|
+            \_ ->
+                host
+                    |> at (startAt + 60000)
+                    |> view
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.attribute (attr "extend-time") ]
+                    |> Expect.all
+                        [ Query.hasNot [ Selector.disabled True ], Query.has [ Selector.text "+5 min" ] ]
+        , test "disabled when +5 would pass 120 minutes (116 + 5), enabled at 115 + 5" <|
+            \_ ->
+                let
+                    button minutes =
+                        host
+                            |> settingsEvent startAt minutes (startAt + 60000)
+                            |> at (startAt + 60000)
+                            |> view
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "extend-time") ]
+                in
+                Expect.all
+                    [ \_ -> button 116 |> Query.has [ Selector.disabled True ]
+                    , \_ -> button 115 |> Query.hasNot [ Selector.disabled True ]
+                    ]
+                    ()
+        , test "a later end with more minutes toasts the extension to everyone" <|
+            \_ ->
+                seated
+                    |> settingsEvent startAt 20 (startAt + 5000)
+                    |> .toast
+                    |> Maybe.map .message
+                    |> Expect.equal (Just "5 more minutes!")
+        , test "a start_now schedule (new start) is not an extension" <|
+            \_ ->
+                spectator
+                    |> at (startAt - 60000)
+                    |> settingsEvent (startAt - 60000) 15 (startAt - 60000)
+                    |> .toast
+                    |> Expect.equal Nothing
+        , test "the extension updates the schedule and the timer" <|
+            \_ ->
+                host
+                    |> at (startAt + 60000)
+                    |> settingsEvent startAt 20 (startAt + 60000)
+                    |> update TogglePresentation
+                    |> Tuple.first
+                    |> view
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.attribute (attr "presentation-timer") ]
+                    |> Query.has [ Selector.text "19:00" ]
+        , test "limit_reached shows a localized toast" <|
+            \_ ->
+                host
+                    |> send [ ( "type", Encode.string "error" ), ( "code", Encode.string "limit_reached" ) ]
+                    |> .toast
+                    |> Maybe.map .message
+                    |> Expect.equal (Just "120-minute limit reached")
+        , test "ExtendTime is ignored at the cap" <|
+            \_ ->
+                let
+                    capped =
+                        host |> settingsEvent startAt 116 (startAt + 60000) |> at (startAt + 60000)
+                in
+                Expect.equal capped (Tuple.first (update ExtendTime capped))
         ]
 
 

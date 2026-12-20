@@ -30,6 +30,7 @@ export const NOT_STARTED_MARGIN_MS = 100
 export const NOT_STARTED_MAX_RETRY_MS = 60000
 export const MAX_THUMB_CHARS = 60000
 export const MAX_MODEL_CHARS = 40000
+export const EXTEND_MAX_MINUTES = 10
 
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
@@ -581,6 +582,13 @@ export class CompetitionClient {
 
   endNow() {
     this.send({ type: 'end_now' })
+  }
+
+  /** Host: add building time (phase 2 F5; the server allows 1–10 minutes, up to 120 in all). */
+  extend(minutes) {
+    const m = Math.trunc(Number(minutes))
+    if (!(m >= 1 && m <= EXTEND_MAX_MINUTES)) return false
+    return this.send({ type: 'extend', minutes: m })
   }
 
   /**
