@@ -501,6 +501,22 @@ spectatorTests =
                         , Query.has [ Selector.attribute (attr "presentation-qr-badge") ]
                         , Query.find [ Selector.attribute (attr "presentation-timer") ]
                             >> Query.has [ Selector.text "14:00" ]
+                        , Query.find [ Selector.attribute (attr "presentation-phase") ]
+                            >> Query.has [ Selector.text "Time left 14:00" ]
+                        ]
+        , test "presentation mode after the end says time's up once (the big timer)" <|
+            \_ ->
+                spectator
+                    |> seat []
+                    |> at (startAt + 16 * 60000)
+                    |> update TogglePresentation
+                    |> Tuple.first
+                    |> view
+                    |> Query.fromHtml
+                    |> Expect.all
+                        [ Query.find [ Selector.attribute (attr "presentation-timer") ]
+                            >> Query.has [ Selector.text "Time's up" ]
+                        , Query.hasNot [ Selector.attribute (attr "presentation-phase") ]
                         ]
         ]
 

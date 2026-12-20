@@ -9049,16 +9049,18 @@ viewPresentation model c =
                     )
                 ]
             , div [ Attr.style "display" "flex", Attr.style "flex-direction" "column", Attr.style "gap" "4px" ]
-                [ div [ Attr.style "font-size" (String.fromInt (max 14 (timerPx // 3)) ++ "px"), Attr.style "font-weight" "700" ]
-                    [ text
-                        (case phase of
-                            Just p_ ->
-                                competitionPhaseText model.language p_
+                [ case phase of
+                    -- After the end the big timer already says "Time's up".
+                    Just BuildGame.Finished ->
+                        text ""
 
-                            Nothing ->
-                                ""
-                        )
-                    ]
+                    _ ->
+                        div
+                            [ Attr.attribute "data-testid" "presentation-phase"
+                            , Attr.style "font-size" (String.fromInt (max 14 (timerPx // 3)) ++ "px")
+                            , Attr.style "font-weight" "700"
+                            ]
+                            [ text (Maybe.map (competitionPhaseText model.language) phase |> Maybe.withDefault "") ]
                 , div [ Attr.attribute "data-testid" "presentation-counts", Attr.style "font-size" (String.fromInt (max 12 (timerPx // 4)) ++ "px"), Attr.style "opacity" "0.75" ]
                     [ text (competitionCountsText model.language c) ]
                 ]
