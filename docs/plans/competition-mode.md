@@ -654,6 +654,14 @@ close codes are as in §3/§13/§14/§15; the points below are choices where the
   `--var ALLOWED_ORIGINS` as suggested: an explicit allowlist also rejects origin-less requests, which most of
   that suite sends. `npm test` passes as a whole.
 
+### §17 decisions — done (WP-A)
+- WS upgrades 120 / 60 s per IP; the per-IP create edge limit applies with and without TOTP (the global quota
+  still only without); `buildMinutes` 1–120; `FLUSH_DELAY_MS = 10000` (synchronous flushes unchanged).
+- `accepted { modelAt, bricks }` goes to the participant for every accepted model; for an unchanged model it
+  carries the stored `modelAt`. Rejected, throttled, pre-start and post-grace models get none.
+- Fixture JSON (36 payloads, 40 cases, 13 `starters`) copied byte-identically; every payload, case and starter
+  expectation agrees with the TS implementation (no disagreements).
+
 ## WP-B deviations / notes (continued): client (§2, §6, §12–§14) (folded into §6 in rev. 2)
 - Elm event constructors are `WelcomeEvent`, `JoinedEvent`, `CountsEvent`, `ErrorEvent` (the plain names are
   the payload type aliases); `Seat`, `SeatRemoved`, `Resync`, `SettingsChanged`, `HostOk`, `Status`, `Created`,
