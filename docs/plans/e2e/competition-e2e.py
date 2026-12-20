@@ -20,7 +20,8 @@ INIT = """
   window.__sent = [];
   window.WebSocket = function(u, p){ const ws = new O(u, p); window.__ws = ws;
     const os = ws.send.bind(ws); ws.send = d => { if (d!=='ping') window.__sent.push(String(d).slice(0,40)); return os(d); };
-    ws.addEventListener('message', e => { if (typeof e.data==='string' && e.data!=='pong') window.__frames.push(e.data.slice(0,300)); });
+    ws.addEventListener('message', e => { if (typeof e.data==='string' && e.data!=='pong') { window.__frames.push(e.data.slice(0,300));
+      try { const m = JSON.parse(e.data); if (m.type === 'seat' || m.type === 'names' || m.type === 'stage') (window.__meta = window.__meta || []).push({type: m.type, seat: m.seat, anon: m.anon, hasName: 'name' in m, shown: m.shown, names: m.names, stage: m.type === 'stage' ? m : undefined}); } catch {} } });
     return ws; };
   window.WebSocket.prototype = O.prototype; Object.assign(window.WebSocket, {OPEN:1,CLOSED:3,CONNECTING:0,CLOSING:2}); })();
 """
@@ -150,6 +151,59 @@ with sync_playwright() as p:
     spec.screenshot(path=OUT+"05-spectator-grid-building.png")
     check("spectator has no export while building; the host has", spec.locator('[data-testid="export-mpd"]').count() == 0 and host.locator('[data-testid="export-mpd"]').count() == 1)
 
+    # ---- phase 2 stage 2: names hidden by default, stage, spotlight, names toggle
+    NAMES = ("Aino", "Eetu", "Kolmas")
+    def meta(pg): return pg.evaluate("window.__meta || []")
+    def has_name(pg): return [n for n in NAMES if n in pg.content()]
+    seat_meta = [m for m in meta(spec) if m["type"] == "seat"]
+    check("names hidden: spectator seat frames carry anon, never name", len(seat_meta) >= 2 and all(not m["hasName"] and isinstance(m.get("anon"), int) for m in seat_meta), seat_meta[:3])
+    labels = spec.eval_on_selector_all('[data-testid="competition-card"]', "cs=>cs.map(c=>c.innerText.replace(/\\s+/g,' '))")
+    check("names hidden: spectator grid shows only Rakennelma N", not has_name(spec) and all(re.search(r"Rakennelma \d+", t) for t in labels), labels)
+    host_labels = host.eval_on_selector_all('[data-testid="competition-card"]', "cs=>cs.map(c=>c.innerText.replace(/\\s+/g,' '))")
+    check("names hidden: the host sees the names with the neutral label", any(re.search(r"Aino #\d+ \(Rakennelma \d+\)", t) for t in host_labels), host_labels)
+    check("participant sees own name while hidden", "Aino" in p1.inner_text('[data-testid="game-timer"]'))
+    check("only the host has the presentation remote", host.locator('[data-testid="stage-remote-toggle"]').count() == 1 and spec.locator('[data-testid="stage-remote-toggle"]').count() == 0)
+    # the projector: a second spectator in presentation mode
+    pc, proj = ctx("projector")
+    proj.goto(BASE + "#/game/" + room + "/watch"); proj.wait_for_timeout(4000)
+    proj.click('[data-testid="presentation-toggle"]'); proj.wait_for_timeout(1500)
+    check("projector presents the grid first", proj.get_attribute('[data-testid="competition-presentation"]', "data-stage-view") == "grid")
+    host.click('[data-testid="stage-remote-toggle"]'); host.wait_for_selector('[data-testid="stage-remote"]')
+    host.click('[data-testid="stage-view-spotlight"]'); proj.wait_for_timeout(1200)
+    check("projector follows the host's stage to spotlight within ~1 s", proj.locator('[data-testid="competition-spotlight"]').count() == 1 and proj.locator('[data-testid="spotlight-canvas"] canvas').count() >= 1)
+    proj.wait_for_timeout(4000)
+    plabel = proj.inner_text('[data-testid="spotlight-label"]')
+    check("spotlight label is neutral and no name is in the projector DOM", re.fullmatch(r"Rakennelma \d+", plabel.strip()) and not has_name(proj), (plabel, has_name(proj)))
+    proj.screenshot(path=OUT+"11-spotlight.png")
+    # pin the next build; a second spectator in presentation shows the same pinned build
+    host.click('[data-testid="spotlight-next"]'); host.wait_for_timeout(1500)
+    stages = [m["stage"] for m in meta(host) if m["type"] == "stage"]
+    pinned = stages[-1]["spotlight"]["seat"] if stages else None
+    check("host next -> stage_set pin broadcast", pinned is not None and stages[-1]["view"] == "spotlight", stages[-1:] if stages else stages)
+    spec.click('[data-testid="presentation-toggle"]'); spec.wait_for_timeout(3000)
+    seats_shown = [pg.get_attribute('[data-testid="competition-spotlight"]', "data-seat") for pg in (spec, proj)]
+    modes = [pg.get_attribute('[data-testid="spotlight-mode"]', "data-pinned") for pg in (spec, proj)]
+    check("pin shown on both spectators", seats_shown == [str(pinned)] * 2 and modes == ["true", "true"], (pinned, seats_shown, modes))
+    spec.screenshot(path=OUT+"13-spotlight-pinned.png")
+    host.set_viewport_size({"width": 390, "height": 844}); host.wait_for_timeout(700)
+    check("host remote is a bottom sheet on a phone", host.evaluate("getComputedStyle(document.querySelector('[data-testid=stage-remote]')).position") == "fixed")
+    host.screenshot(path=OUT+"12-host-remote-phone.png")
+    # names on: everyone gets the names
+    host.click('[data-testid="names-toggle"]'); proj.wait_for_timeout(2000)
+    shown = [m for m in meta(proj) if m["type"] == "names"]
+    check("names_set on -> names frame with every seat to spectators", bool(shown) and shown[-1]["shown"] is True and {n["name"] for n in shown[-1]["names"]} >= {"Aino", "Eetu"}, shown[-1:] if shown else shown)
+    plabel = proj.inner_text('[data-testid="spotlight-label"]').strip()
+    check("names on: the projector shows the name", plabel in ("Aino", "Eetu") and spec.inner_text('[data-testid="spotlight-label"]').strip() == plabel, plabel)
+    check("names toggle reads on for the host", host.get_attribute('[data-testid="names-toggle"]', "aria-checked") == "true")
+    proj.screenshot(path=OUT+"14-names-shown.png")
+    host.set_viewport_size({"width": 1280, "height": 800})
+    # back to the grid for the rest of the run
+    host.click('[data-testid="stage-view-grid"]'); host.wait_for_timeout(1200)
+    check("stage back to grid on the projector", proj.get_attribute('[data-testid="competition-presentation"]', "data-stage-view") == "grid")
+    host.click('[data-testid="stage-remote-toggle"]')
+    spec.click('[data-testid="presentation-toggle"]'); spec.wait_for_timeout(800)
+    pc.close()
+
     # ---- devtools over-kit model
     over = pl["set-one-too-many"]["b64"]
     p1.wait_for_timeout(2500)
@@ -207,6 +261,7 @@ with sync_playwright() as p:
     builds = len(files) - 1
     check("export .mpd: main + one 0 FILE per build", dl.value.suggested_filename == f"kisa-{room}.mpd" and 1 <= builds <= seats_with_build and files[0] == f"0 FILE kisa-{room.lower()}.ldr", (len(files), seats_with_build))
     refs = [l for l in mpd.split("\n0 FILE ")[0].splitlines() if l.startswith("1 ")]
+    check("export .mpd: labelled with the names now shown", "Aino" in mpd, [l for l in mpd.splitlines() if l.startswith("0 ") and "Aino" in l][:2])
     check("export .mpd: the main model references every build", len(refs) == builds and all(r.split()[-1] in [f.split()[-1] for f in files[1:]] for r in refs), refs)
     with spec.expect_download() as dl:
         spec.click('[data-testid="export-contact-sheet"]')

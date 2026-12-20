@@ -325,3 +325,78 @@ No protocol deviation: the client sends `{type: "extend", minutes: 5}` (host onl
   with `buildMinutes` 8; participant and host timers +5:00; the toast; no spectator export while building (host has it);
   spectator `.mpd` after the end (main + one `0 FILE` per build, every build referenced); the contact sheet is a PNG.
   Screenshots `15-host-extend.png`, `16-contact-sheet.png` (stage 2 keeps 11–14 as planned).
+
+## Stage 2 client expectations (brick-play, draft 2026-12-20 — the server notes win where they differ)
+What the stage 2 client will send and read, so both sides can line up. The client decodes leniently and will be
+adapted to the "Stage 2 server notes" once they exist.
+- Host → server: `stage_set {view?: "grid"|"spotlight", spotlightSeat?: int|null, intervalMs?: 8000|15000|30000}`
+  (§2.2 without the reveal/vote fields), and `names_set {shown: bool}` for the names toggle.
+- Server → all: `stage {v, view, spotlight: {seat: int|null, since, intervalMs}}`, also as `welcome.stage`. Unknown views
+  are shown as `grid`.
+- Names state: read from `stage.namesShown`, `welcome.namesShown`, `settings.namesShown` or a `names {shown, names:
+  [{seat, name}]}` frame (whichever the server sends). Turning names off makes non-host clients drop the names they
+  hold; turning them on fills them from `names` (or the next `seat` frames).
+- `seat` (+ `joined`): `anon` (display number) always; `name` omitted to non-hosts while hidden. The client labels a
+  seat without a name "Rakennelma {anon}" / "Build {anon}" (falls back to the seat number without `anon`).
+
+## Stage 2 server notes (notes/signaling `claude/competition-room`, 2026-12-20 — normative for stage 2)
+Implements the client expectations above; per-seat reveal (`reveal` view, `reveal_name`, `revealed`) and everything
+voting are **not** implemented. Names state lives in one place: `settings.namesShown`.
+- **Create:** `settings.namesShown?: boolean`. Absent → `true` (a stage-1 client requires `name` in `seat`/`joined`,
+  so the server can't hide names from it). **The stage-2 share dialog must send `namesShown: false` explicitly** to get
+  the default "hidden" competition. Not a boolean → `400 bad_request`. Echoed in `201.settings`, `welcome.settings` and
+  every `settings` frame. Rooms created before stage 2 read as `namesShown: true`.
+- **Host → server `names_set {shown: bool}`** (host only, else `forbidden`; not a bool → `bad_request`; allowed in any
+  phase; idempotent). Effect: meta written at once (privacy state is never coalesced), then
+  `names {shown, names: [{seat, name}]}` to every spectator socket — the full list of non-kicked seats when shown (and
+  always to the host), `names: []` to non-hosts when hidden — then `settings` (with the new `namesShown`) to all sockets
+  incl. participants. Non-host clients drop the names they hold when `namesShown` turns false.
+- **After `host_ok`** the server sends the host `names {shown, names: [...all non-kicked seats...]}` (the spectate sync
+  ran before host_auth, so it was public).
+- **Withholding** (one function `nameVisible`: host or `namesShown` → name): `seat` frames are serialised per recipient
+  (host / public); while hidden a non-host `seat` frame has no `name` (spectate sync, joins, models, thumbs, online
+  flips). A rename while hidden goes to hosts only. `joined` always carries the participant's own name. Participants
+  never receive other seats. `seat_removed`/`counts` carry no names.
+- **`anon`:** every `seat` and `joined` frame carries `anon` — a random display number 1..maxParticipants, unique among
+  non-kicked seats, fixed at seat creation (stored in `seats.anon`; legacy rows get `anon = seat`).
+- **Host → server `stage_set {view?: "grid"|"spotlight", spotlightSeat?: int|null, intervalMs?: 8000|15000|30000}`**
+  (host only). At least one field; any other `view` / interval / non-int seat → `bad_request`; `spotlightSeat` not an
+  existing non-kicked seat → `bad_request`. Setting `spotlightSeat` or `intervalMs` resets `since = server now`.
+  Every accepted `stage_set` does `v++` and broadcasts.
+- **Server → all sockets `stage {v, view, spotlight: {seat: int|null, since, intervalMs}}`**, and the same object (without
+  `type`) as `welcome.stage`. Default `{v: 0, view: "grid", spotlight: {seat: null, since: createdAt, intervalMs: 15000}}`.
+  Kicking the pinned seat unpins it (`seat: null`, `since = now`, `v++`, broadcast). Stage writes are coalesced: they
+  ride the 10 s flush timer and are also flushed on `end_now`, a host socket closing, a participant leaving and the
+  alarm.
+- Storage: `meta.schema = 2`, `seats.anon` added by a guarded `ALTER TABLE` (lazy migration on load of a pre-stage-2
+  room), meta keys `names_shown`, `stage`.
+- Client rule for `stage.v`: apply every `stage` frame in arrival order (frames on one socket are ordered); don't drop
+  one with a smaller `v` — after an eviction before the coalesced write, `v` restarts from the last written value.
+- Host commands keep today's conventions: no `seq`/`frame` on their errors; per-socket budget 10 frames burst
+  (+10/s), so a remote UI should not fire more than ~10 taps at once.
+
+## Stage 2 client notes (brick-play, 2026-12-20)
+Follows the server notes above with no protocol deviation. The share dialog (and `createCompetition`) always sends
+`settings.namesShown` (false by default). The host sends `stage_set` (only valid fields; empty or bad patches are not
+sent) and `names_set {shown}`. Every `stage` frame is applied in arrival order (no `v` check). Names come from
+`settings.namesShown` (welcome/settings) and `names` frames; a welcome without the flag (pre-stage-2 server) shows names.
+- **New module `CompetitionStage.elm`** (pure): stage decoder (unknown views → grid), `featuredSeat` (E2; a pin
+  holds while the seat exists, else rotation over seats with a build ordered by `anon`), `neighbour` for prev/next,
+  and the neutral "Rakennelma N" / "Build N" label (`anon`, else the seat number).
+- **Presentation follows the stage** after the waiting lobby: `spotlight` shows the featured build full-screen in 3D
+  (`showReadOnlyBuild`; `Core.fitView` once the viewport has bounds, since bounds are unknown until parts load; a newer
+  model of the same seat reloads at most every 10 s, keeping the turning camera), turning at 0.0004 rad/ms via
+  `Core.orbitCamera` (off with `prefers-reduced-motion`), with the label, bricks, a thumbnail strip with the featured
+  build marked, and pinned / "⟳ N s". Outside presentation the grid doesn't follow the stage.
+- **Host remote**: a "Ohjaa esitystä / Presentation remote" header button opens a panel (a fixed bottom sheet under
+  640 px): Grid/Spotlight, previous/next (pins the neighbour), pin/auto, interval 8/15/30 s, and the names switch.
+- **Names hidden**: non-hosts drop held names and show the neutral label in the grid, inspector, lobby, spotlight and
+  export; the host's grid shows "Aino #1 (Rakennelma 2)", but the host's presentation and export are neutral, and
+  the contact sheet omits seat numbers. A participant sees their own name in the timer pill.
+- **Not built**: per-seat reveal stepping (not on the server either), a per-card "pin this" button for the host.
+- e2e (`e2e/competition-e2e.py`, notes `deebaf2`): **48/48**. New checks: spectator seat frames carry `anon`, never
+  `name`; neutral spectator grid; host sees name + neutral label; participant sees own name; remote host-only;
+  projector follows grid → spotlight within ~1 s with a neutral label and no name in its DOM; next → pin broadcast,
+  the same pinned seat on two spectators; bottom sheet at phone width; names on → `names` frame with every seat and
+  the name on both projectors; back to grid; the `.mpd` carries the names once shown. Screenshots `11-spotlight.png`,
+  `12-host-remote-phone.png`, `13-spotlight-pinned.png`, `14-names-shown.png`.
