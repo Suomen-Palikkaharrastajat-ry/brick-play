@@ -111,6 +111,7 @@ import Browser.Events
 import BuildGame
 import Bytes exposing (Bytes)
 import Competition exposing (Competition)
+import CompetitionExport
 import Data
 import Dict exposing (Dict)
 import EmbeddedParts
@@ -502,6 +503,8 @@ type Msg
     | StartNow
     | EndNow
     | ExtendTime
+    | ExportMpd
+    | ExportContactSheet
     | TogglePresentation
     | ExitPresentation
     | InspectSeat (Maybe Int)
@@ -3407,6 +3410,22 @@ step msg model =
 
                     else
                         ( model, Cmd.none )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        ExportMpd ->
+            case model.competition of
+                Just c ->
+                    ( model, exportMpdCmd model.language c )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        ExportContactSheet ->
+            case model.competition of
+                Just c ->
+                    ( model, contactSheetCmd model.language c )
 
                 Nothing ->
                     ( model, Cmd.none )
@@ -8730,6 +8749,7 @@ viewCompetitionGrid model c =
 
                   else
                     text ""
+                , competitionExportButtons model c
                 , gridButton "copy-competition-link" FeatherIcons.link (t "Kopioi osallistujan linkki" "Copy participant link") (CopyText (Competition.participantUrl model.baseUrl c))
                 , gridButton "presentation-toggle" FeatherIcons.maximize (t "Esitystila" "Presentation") TogglePresentation
                 ]
@@ -8884,6 +8904,104 @@ extendedText lang minutes =
                     else
                         " more minutes!"
                    )
+
+
+{-| Export buttons: the host at any time, spectators after the end.
+-}
+competitionExportButtons : Model -> Competition -> Html Msg
+competitionExportButtons model c =
+    if Competition.canExport model.nowMillis c then
+        let
+            t fi en =
+                case model.language of
+                    Fi ->
+                        fi
+
+                    En ->
+                        en
+        in
+        span [ Attr.style "display" "inline-flex", Attr.style "flex-wrap" "wrap", Attr.style "gap" "8px" ]
+            [ gridButton "export-mpd" FeatherIcons.download (t "Lataa kaikki (.mpd)" "Download all (.mpd)") ExportMpd
+            , gridButton "export-contact-sheet" FeatherIcons.image (t "Lataa kuvakooste (.png)" "Download contact sheet (.png)") ExportContactSheet
+            ]
+
+    else
+        text ""
+
+
+exportTitle : Language -> Competition -> String
+exportTitle lang c =
+    case lang of
+        Fi ->
+            "Palikkakisa " ++ c.room
+
+        En ->
+            "Brick competition " ++ c.room
+
+
+exportMpdCmd : Language -> Competition -> Cmd Msg
+exportMpdCmd lang c =
+    let
+        mpd =
+            CompetitionExport.toMpd
+                { title = exportTitle lang c
+                , room = c.room
+                , entries =
+                    Competition.exportEntries c
+                        |> List.map (\e -> { seat = e.seat, label = e.label, bytes = e.bytes })
+                }
+    in
+    competitionCommand "downloadText"
+        [ ( "filename", Encode.string ("kisa-" ++ c.room ++ ".mpd") )
+        , ( "text", Encode.string mpd )
+        , ( "mime", Encode.string "text/plain" )
+        ]
+
+
+contactSheetCmd : Language -> Competition -> Cmd Msg
+contactSheetCmd lang c =
+    let
+        entries =
+            Competition.exportEntries c
+
+        count =
+            List.length entries
+    in
+    competitionCommand "contactSheet"
+        [ ( "filename", Encode.string ("kisa-" ++ c.room ++ ".png") )
+        , ( "title", Encode.string (exportTitle lang c) )
+        , ( "subtitle"
+          , Encode.string
+                (case lang of
+                    Fi ->
+                        String.fromInt count ++ " rakennelmaa"
+
+                    En ->
+                        String.fromInt count ++ " builds"
+                )
+          )
+        , ( "locale"
+          , Encode.string
+                (case lang of
+                    Fi ->
+                        "fi-FI"
+
+                    En ->
+                        "en-GB"
+                )
+          )
+        , ( "entries"
+          , Encode.list
+                (\e ->
+                    Encode.object
+                        [ ( "label", Encode.string e.label )
+                        , ( "detail", Encode.string ("#" ++ String.fromInt e.seat ++ " · " ++ bricksText lang e.bricks) )
+                        , ( "thumb", Encode.string e.thumbnail )
+                        ]
+                )
+                entries
+          )
+        ]
 
 
 gridButton : String -> FeatherIcons.Icon -> String -> Msg -> Html Msg

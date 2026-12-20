@@ -5,6 +5,7 @@ import { initSnapshots, copyWebglCanvasTo2d } from './vendor/brick-studio/packag
 import { initThumbnails } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/thumbnail-pipeline.js'
 import { encodeHash, toUint8Array } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/url-hash-codec.js'
 import { Broadcaster, Viewer } from './share.js'
+import { canvasToPng, drawContactSheet } from './contact-sheet.js'
 import { CompetitionClient, createCompetition, encodeThumbnail, hostKeyKey, PLAYER_NAME_KEY } from './competition.js'
 import { installBufferCache } from './webgl-buffer-cache.js'
 import { initCrashGuard } from './crash-guard.js'
@@ -244,20 +245,24 @@ if (runtime.app?.ports?.copyToClipboard) {
   })
 }
 
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  // Revoke later: some browsers start the download asynchronously.
+  setTimeout(() => URL.revokeObjectURL(url), 10000)
+}
+
 if (runtime.app?.ports?.downloadStudioIo) {
   runtime.app.ports.downloadStudioIo.subscribe(({ filename, ldrText }) => {
     const zipData = zipSync({
       'model.ldr': strToU8(ldrText),
     })
-    const blob = new Blob([zipData], { type: 'application/octet-stream' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename || 'model.io'
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    URL.revokeObjectURL(url)
+    downloadBlob(new Blob([zipData], { type: 'application/octet-stream' }), filename || 'model.io')
   })
 }
 
@@ -526,6 +531,22 @@ runtime.app?.ports?.competitionCommand?.subscribe((command) => {
     case 'extend':
       competition?.extend(command.minutes)
       break
+    case 'downloadText':
+      downloadBlob(new Blob([String(command.text ?? '')], { type: command.mime || 'text/plain' }), command.filename || 'download.txt')
+      break
+    case 'contactSheet': {
+      let date = ''
+      try {
+        date = new Date().toLocaleDateString(command.locale || undefined)
+      } catch {
+        date = ''
+      }
+      drawContactSheet({ ...command, date, footer: window.location.host })
+        .then(canvasToPng)
+        .then((blob) => downloadBlob(blob, command.filename || 'kisa.png'))
+        .catch((err) => console.error('[competition] contact sheet failed', err))
+      break
+    }
     case 'fullscreen':
       try {
         if (command.on && !document.fullscreenElement) document.documentElement.requestFullscreen?.()?.catch?.(() => {})

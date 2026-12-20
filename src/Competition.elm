@@ -4,6 +4,7 @@ module Competition exposing
     , mergeSeat, removeSeat, sortedSeats
     , participantUrl
     , extendMinutes, Extend(..), extendState, extendedBy
+    , canExport, ExportEntry, exportEntries
     )
 
 {-| The client state of one competition ("Kisa", see `BuildGame` and
@@ -15,6 +16,7 @@ schedule and clock offset, the participant's seat, and the seats spectators see.
 @docs mergeSeat, removeSeat, sortedSeats
 @docs participantUrl
 @docs extendMinutes, Extend, extendState, extendedBy
+@docs canExport, ExportEntry, exportEntries
 
 -}
 
@@ -269,3 +271,55 @@ extendedBy next serverTime competition =
 
         Nothing ->
             Nothing
+
+
+
+-- ── Export (phase 2 F4) ───────────────────────────────────────────────────────
+
+
+{-| The export buttons: the host at any time, spectators after the end, and
+only when some seat has a build.
+-}
+canExport : Int -> Competition -> Bool
+canExport localNow competition =
+    let
+        allowed =
+            case competition.role of
+                Host ->
+                    True
+
+                Spectator ->
+                    phase localNow competition == Just BuildGame.Finished
+
+                Participant ->
+                    False
+    in
+    allowed && not (List.isEmpty (exportEntries competition))
+
+
+{-| One seat's final build for the export, labelled as this browser sees it.
+-}
+type alias ExportEntry =
+    { seat : Int
+    , label : String
+    , bricks : Int
+    , bytes : List Int
+    , thumbnail : String
+    }
+
+
+{-| The seats with a build, in seat order.
+-}
+exportEntries : Competition -> List ExportEntry
+exportEntries competition =
+    sortedSeats competition
+        |> List.filter (\s -> not (List.isEmpty s.bytes))
+        |> List.map
+            (\s ->
+                { seat = s.seat
+                , label = s.name
+                , bricks = s.bricks
+                , bytes = s.bytes
+                , thumbnail = s.thumbnail
+                }
+            )

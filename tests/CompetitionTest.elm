@@ -30,6 +30,7 @@ suite =
         , setEditingTests
         , spectatorTests
         , extendTests
+        , exportTests
         ]
 
 
@@ -645,6 +646,39 @@ extendTests =
                         host |> settingsEvent startAt 116 (startAt + 60000) |> at (startAt + 60000)
                 in
                 Expect.equal capped (Tuple.first (update ExtendTime capped))
+        ]
+
+
+exportTests : Test
+exportTests =
+    describe "export buttons (phase 2 F4)"
+        [ test "the host any time, spectators after the end, participants never" <|
+            \_ ->
+                let
+                    withBuild =
+                        seat [ ( "bytes", Encode.list Encode.int [ 1, 2 ] ) ]
+                in
+                Expect.all
+                    [ \_ -> shows True "export-mpd" (host |> withBuild |> at (startAt - 60000))
+                    , \_ -> shows True "export-mpd" (host |> withBuild |> at (startAt + 60000))
+                    , \_ -> shows False "export-mpd" (spectator |> withBuild |> at (startAt + 60000))
+                    , \_ -> shows True "export-mpd" (spectator |> withBuild |> at (endAt + 1000))
+                    , \_ -> shows True "export-contact-sheet" (spectator |> withBuild |> at (endAt + 1000))
+                    , \_ -> shows False "export-mpd" (seated |> at (endAt + 1000))
+                    ]
+                    ()
+        , test "hidden while no seat has a build" <|
+            \_ ->
+                shows False "export-mpd" (host |> seat [] |> at (startAt + 60000))
+        , test "the entries are the seats with a build, labelled with the visible name" <|
+            \_ ->
+                host
+                    |> seat [ ( "bytes", Encode.list Encode.int [ 1, 2 ] ), ( "thumb", Encode.string "data:image/webp;base64,AA" ) ]
+                    |> send [ ( "type", Encode.string "seat" ), ( "seat", Encode.int 4 ), ( "name", Encode.string "Eetu" ), ( "online", Encode.bool True ) ]
+                    |> .competition
+                    |> Maybe.map Competition.exportEntries
+                    |> Expect.equal
+                        (Just [ { seat = 3, label = "Veeti", bricks = 2, bytes = [ 1, 2 ], thumbnail = "data:image/webp;base64,AA" } ])
         ]
 
 
