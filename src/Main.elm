@@ -8477,6 +8477,8 @@ overlayCard : String -> String -> Html Msg
 overlayCard title body =
     div
         [ Attr.attribute "data-testid" "game-overlay"
+        , Attr.attribute "role" "status"
+        , Attr.attribute "aria-live" "polite"
         , Attr.style "position" "absolute"
         , Attr.style "inset" "0"
         , Attr.style "display" "flex"
@@ -8563,6 +8565,7 @@ competitionNamePrompt model =
                         , input
                             [ Attr.type_ "text"
                             , Attr.attribute "data-testid" "name-input"
+                            , Attr.attribute "aria-labelledby" "name-prompt-title"
                             , Attr.value c.nameDraft
                             , Attr.maxlength (BuildGame.maxNameLength * 2)
                             , Attr.autofocus True

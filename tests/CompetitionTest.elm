@@ -265,7 +265,21 @@ participantTests =
                     |> view
                     |> Query.fromHtml
                     |> Query.find [ Selector.attribute (attr "name-input") ]
-                    |> Query.has [ Selector.attribute (Html.Attributes.value "Veeti") ]
+                    |> Query.has
+                        [ Selector.attribute (Html.Attributes.value "Veeti")
+                        , Selector.attribute (Html.Attributes.attribute "aria-labelledby" "name-prompt-title")
+                        ]
+        , test "the overlay is announced to screen readers" <|
+            \_ ->
+                participant
+                    |> send [ ( "type", Encode.string "status" ), ( "state", Encode.string "replaced" ) ]
+                    |> view
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.attribute (attr "game-overlay") ]
+                    |> Query.has
+                        [ Selector.attribute (Html.Attributes.attribute "role" "status")
+                        , Selector.attribute (Html.Attributes.attribute "aria-live" "polite")
+                        ]
         , test "time's up says saved only when the last build was accepted" <|
             \_ ->
                 let
