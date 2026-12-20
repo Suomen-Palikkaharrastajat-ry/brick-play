@@ -23,10 +23,10 @@ import Math.Vector3 as Vec3 exposing (Vec3, vec3)
 import Render.Camera as Camera
 import Ring
 import Set
-import Step
 import Studio.Core as Core
 import Studio.Gizmo exposing (DragHandle(..))
 import Studio.Shortcuts exposing (NudgeDirection(..), TurnDirection(..))
+import Studio.Step exposing (StepSize(..))
 import Test exposing (Test, describe, test)
 import Test.Html.Event as Event
 import Test.Html.Query as Query
@@ -447,7 +447,7 @@ ringTests =
                     , canPaste = False
                     , canGroup = False
                     , canUngroup = False
-                    , step = Step.Stud
+                    , step = Stud
                     , coarsePointer = False
                     , language = En
                     , onTurn = \_ -> NoOp
@@ -516,7 +516,7 @@ ringTests =
                     |> Query.fromHtml
                     |> Query.find [ Selector.attribute (Attr.attribute "aria-label" "Bit step") ]
                     |> Event.simulate Event.click
-                    |> Event.expect (SetStepSize Step.Bit)
+                    |> Event.expect (SetStepSize Bit)
         , test "desktop shows keyboard characters on the movement pad" <|
             \_ ->
                 let
@@ -789,7 +789,7 @@ stepTests =
             \_ ->
                 let
                     base =
-                        atAzimuth 0 builtWithOneBrick |> send (SetStepSize Step.Stud)
+                        atAzimuth 0 builtWithOneBrick |> send (SetStepSize Stud)
                 in
                 Expect.all
                     [ \_ -> Expect.equal (vec3 20 0 0) (delta (send (MoveSelection Right) base) base)
@@ -800,7 +800,7 @@ stepTests =
             \_ ->
                 let
                     base =
-                        atAzimuth 0 builtWithOneBrick |> send (SetStepSize Step.HalfStud)
+                        atAzimuth 0 builtWithOneBrick |> send (SetStepSize HalfStud)
                 in
                 Expect.all
                     [ \_ -> Expect.equal (vec3 10 0 0) (delta (send (MoveSelection Right) base) base)
@@ -811,7 +811,7 @@ stepTests =
             \_ ->
                 let
                     base =
-                        atAzimuth 0 builtWithOneBrick |> send (SetStepSize Step.Bit)
+                        atAzimuth 0 builtWithOneBrick |> send (SetStepSize Bit)
                 in
                 Expect.all
                     [ \_ -> Expect.equal (vec3 1 0 0) (delta (send (MoveSelection Right) base) base)
@@ -823,7 +823,7 @@ stepTests =
             \_ ->
                 let
                     base =
-                        atAzimuth 0 builtWithOneBrick |> send (SetStepSize Step.Stud)
+                        atAzimuth 0 builtWithOneBrick |> send (SetStepSize Stud)
                 in
                 Expect.all
                     [ \_ -> Expect.equal (vec3 10 0 0) (delta (pressShift "d" base) base)
@@ -835,13 +835,13 @@ stepTests =
                 let
                     chosen =
                         atAzimuth 0 builtWithOneBrick
-                            |> send (SetStepSize Step.HalfStud)
+                            |> send (SetStepSize HalfStud)
                             |> send (StudioMsg Core.ClearSelection)
                             |> send (AddFreePart { file = "3001.dat", color = 4, name = "Brick 2 x 4" })
                             |> scened
                 in
                 Expect.all
-                    [ \_ -> Expect.equal Step.HalfStud chosen.stepSize
+                    [ \_ -> Expect.equal HalfStud chosen.stepSize
                     , \_ -> Expect.equal (vec3 10 0 0) (selectedDelta (send (MoveSelection Right) chosen) chosen)
                     ]
                     ()
@@ -849,7 +849,7 @@ stepTests =
             \_ ->
                 let
                     v =
-                        openRing (send (SetStepSize Step.HalfStud) builtWithOneBrick)
+                        openRing (send (SetStepSize HalfStud) builtWithOneBrick)
                             |> view
                             |> Query.fromHtml
                 in

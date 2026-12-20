@@ -114,7 +114,8 @@ import EmbeddedParts
 import FeatherIcons
 import Flate
 import Free.Catalog as FreeCatalog
-import Game.BuilderPad as BuilderPad exposing (GamepadRepeat, RepeatDir(..), RepeatSource(..))
+import Game.BuilderLayout as BuilderLayout
+import Game.BuilderPad as BuilderPad exposing (GamepadRepeat, RepeatDir(..), RepeatSource(..), YButtonState)
 import Game.Gamepad as Gamepad
 import Game.XboxHints as XboxHints exposing (Button(..))
 import Gear.Placements as Placements
@@ -156,6 +157,7 @@ import Studio.Health as Health
 import Studio.PartIndex as PartIndex
 import Studio.PartSearch as PartSearch
 import Studio.Shortcuts as StudioShortcuts exposing (TurnDirection(..))
+import Studio.Step exposing (StepSize(..))
 import Studio.UrlPayload as UrlPayload exposing (PartKitItem)
 import Task
 import Technic.Animation as Animation exposing (Animated)
@@ -270,11 +272,6 @@ type alias Model =
     , gamepadRepeat : Maybe GamepadRepeat
     , yButtonState : YButtonState
     }
-
-
-type YButtonState
-    = YIdle
-    | YHeld { usedChord : Bool }
 
 
 {-| A participant in a reverse sharing session.
@@ -868,7 +865,7 @@ init flags =
                         -- Glue locks parts in a puzzle; free building may glue and unglue.
                         >> Core.setGlueEditable (free && not isViewerMode)
                         >> Core.setPasteEnabled ((free || not (List.isEmpty inventory)) && not isViewerMode)
-                        >> Step.apply Step.Stud
+                        >> Step.apply Stud
                     )
 
         initialModel =
@@ -907,7 +904,7 @@ init flags =
             , baseUrl = Maybe.withDefault "https://rakenna.palikkaharrastajat.fi/" flags.baseUrl
             , tidy = []
             , tidyOpen = False
-            , stepSize = Step.Stud
+            , stepSize = Stud
             , ringPart = Nothing
             , lastTap = Nothing
             , hintSeen = flags.hintSeen
@@ -948,7 +945,7 @@ init flags =
             , dockCursor = 0
             , lastSelectedIds = Set.empty
             , gamepadRepeat = Nothing
-            , yButtonState = YIdle
+            , yButtonState = BuilderPad.yIdle
             }
 
         fetchViewportSize =
@@ -2464,10 +2461,10 @@ step msg model =
 
                 nextStep =
                     if active then
-                        Step.Stud
+                        Stud
 
                     else
-                        Step.Bit
+                        Bit
 
                 nextStudio =
                     model.studio
@@ -4163,9 +4160,10 @@ viewNormalBuilder model =
           hideForCamera <|
             header
                 [ Attr.style "position" "absolute"
-                , Attr.style "top" "0.75rem"
-                , Attr.style "left" "0.75rem"
-                , Attr.style "right" "0.75rem"
+                , Attr.style "top" "0"
+                , Attr.style "left" "0"
+                , Attr.style "right" "0"
+                , Attr.style "padding" BuilderLayout.safeTopBarPadding
                 , Attr.style "display" "flex"
                 , Attr.style "flex-wrap" "wrap"
                 , Attr.style "align-items" "center"
@@ -5329,6 +5327,8 @@ bottomArea model =
     div
         ([ Attr.style "position" "absolute"
          , Attr.style "bottom" "0.75rem"
+         , Attr.style "padding" BuilderLayout.safeDockPadding
+         , Attr.style "box-sizing" "border-box"
          , Attr.style "display" "flex"
          , Attr.style "flex-direction" "column"
          , Attr.style "align-items" "center"
@@ -6895,7 +6895,7 @@ tickGamepad dtSec model =
             Gamepad.state model.gamepad
     in
     if not pad.connected then
-        ( { model | gamepadRepeat = Nothing, yButtonState = YIdle }, Cmd.none )
+        ( { model | gamepadRepeat = Nothing, yButtonState = BuilderPad.yIdle }, Cmd.none )
 
     else
         let
@@ -6985,25 +6985,19 @@ handleGamepadUpdate raw model =
             updatedModel =
                 { model | gamepad = nextPad }
 
+            ( nextYState, shouldTapTurn ) =
+                BuilderPad.releaseY pad.y updatedModel.yButtonState
+
             ( afterYRelease, releaseCmd ) =
-                case updatedModel.yButtonState of
-                    YHeld { usedChord } ->
-                        if not pad.y then
-                            let
-                                cleared =
-                                    { updatedModel | yButtonState = YIdle }
-                            in
-                            if not usedChord && not (hasBlockingModal cleared) && not (isReadOnlyBoard cleared) && Core.hasSelection cleared.studio then
-                                step (TurnSelection TurnRight) cleared
+                let
+                    cleared =
+                        { updatedModel | yButtonState = nextYState }
+                in
+                if shouldTapTurn && not (hasBlockingModal cleared) && not (isReadOnlyBoard cleared) && Core.hasSelection cleared.studio then
+                    step (TurnSelection TurnRight) cleared
 
-                            else
-                                ( cleared, Cmd.none )
-
-                        else
-                            ( updatedModel, Cmd.none )
-
-                    YIdle ->
-                        ( updatedModel, Cmd.none )
+                else
+                    ( cleared, Cmd.none )
 
             ( nextModel, actionCmd ) =
                 if afterYRelease.helpOpen then
@@ -7045,7 +7039,7 @@ handleGamepadUpdate raw model =
                         ( afterYRelease, Cmd.none )
 
                 else if edges.start then
-                    step ToggleHelp { afterYRelease | yButtonState = YIdle, gamepadRepeat = Nothing }
+                    step ToggleHelp { afterYRelease | yButtonState = BuilderPad.yIdle, gamepadRepeat = Nothing }
 
                 else if isReadOnlyBoard afterYRelease then
                     if edges.r3 then
@@ -7056,49 +7050,36 @@ handleGamepadUpdate raw model =
 
                 else if edges.lb then
                     if afterYRelease.free then
-                        cycleFreeTab -1 { afterYRelease | yButtonState = YIdle, gamepadRepeat = Nothing }
+                        cycleFreeTab -1 { afterYRelease | yButtonState = BuilderPad.yIdle, gamepadRepeat = Nothing }
 
                     else
-                        cycleDockCursor -1 { afterYRelease | yButtonState = YIdle, gamepadRepeat = Nothing }
+                        cycleDockCursor -1 { afterYRelease | yButtonState = BuilderPad.yIdle, gamepadRepeat = Nothing }
 
                 else if edges.rb then
                     if afterYRelease.free then
-                        cycleFreeTab 1 { afterYRelease | yButtonState = YIdle, gamepadRepeat = Nothing }
+                        cycleFreeTab 1 { afterYRelease | yButtonState = BuilderPad.yIdle, gamepadRepeat = Nothing }
 
                     else
-                        cycleDockCursor 1 { afterYRelease | yButtonState = YIdle, gamepadRepeat = Nothing }
+                        cycleDockCursor 1 { afterYRelease | yButtonState = BuilderPad.yIdle, gamepadRepeat = Nothing }
 
                 else
                     let
                         chordTurn =
                             if pad.y && Core.hasSelection afterYRelease.studio then
-                                case BuilderPad.edgeDirection edges of
-                                    Just ( _, RepeatLeft ) ->
-                                        Just TurnLeft
-
-                                    Just ( _, RepeatRight ) ->
-                                        Just TurnRight
-
-                                    Just ( _, RepeatUp ) ->
-                                        Just TipForward
-
-                                    Just ( _, RepeatDown ) ->
-                                        Just TipBackward
-
-                                    Nothing ->
-                                        Nothing
+                                BuilderPad.edgeDirection edges
+                                    |> Maybe.map (Tuple.second >> BuilderPad.yChordTurn)
 
                             else
                                 Nothing
                     in
                     case chordTurn of
                         Just turnDir ->
-                            step (TurnSelection turnDir) { afterYRelease | yButtonState = YHeld { usedChord = True }, gamepadRepeat = Nothing }
+                            step (TurnSelection turnDir) { afterYRelease | yButtonState = BuilderPad.markYChord afterYRelease.yButtonState, gamepadRepeat = Nothing }
 
                         Nothing ->
                             if edges.y then
                                 if Core.hasSelection afterYRelease.studio then
-                                    ( { afterYRelease | yButtonState = YHeld { usedChord = False }, gamepadRepeat = Nothing }, Cmd.none )
+                                    ( { afterYRelease | yButtonState = BuilderPad.pressY, gamepadRepeat = Nothing }, Cmd.none )
 
                                 else
                                     reselectLastOrLatest afterYRelease
@@ -7201,22 +7182,7 @@ applyGamepadDirection source dir model =
 
         FromStick ->
             if Core.hasSelection model.studio then
-                let
-                    nudgeDir =
-                        case dir of
-                            RepeatLeft ->
-                                StudioShortcuts.Left
-
-                            RepeatRight ->
-                                StudioShortcuts.Right
-
-                            RepeatUp ->
-                                StudioShortcuts.Away
-
-                            RepeatDown ->
-                                StudioShortcuts.Toward
-                in
-                step (MoveSelection nudgeDir) model
+                step (MoveSelection (BuilderPad.directionToNudge dir)) model
 
             else
                 case dir of
@@ -7500,34 +7466,26 @@ cycleStepSize : Model -> ( Model, Cmd Msg )
 cycleStepSize model =
     let
         nextSize =
-            case model.stepSize of
-                Step.Stud ->
-                    Step.HalfStud
-
-                Step.HalfStud ->
-                    Step.Bit
-
-                Step.Bit ->
-                    Step.Stud
+            Step.cycle model.stepSize
 
         label =
             case ( model.language, nextSize ) of
-                ( Fi, Step.Stud ) ->
+                ( Fi, Stud ) ->
                     "Askel: 1 nuppi"
 
-                ( Fi, Step.HalfStud ) ->
+                ( Fi, HalfStud ) ->
                     "Askel: ½ nuppi"
 
-                ( Fi, Step.Bit ) ->
+                ( Fi, Bit ) ->
                     "Askel: hieno"
 
-                ( En, Step.Stud ) ->
+                ( En, Stud ) ->
                     "Step: 1 stud"
 
-                ( En, Step.HalfStud ) ->
+                ( En, HalfStud ) ->
                     "Step: ½ stud"
 
-                ( En, Step.Bit ) ->
+                ( En, Bit ) ->
                     "Step: fine"
 
         ( nextModel, cmd ) =

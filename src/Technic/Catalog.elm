@@ -169,6 +169,24 @@ curatedParts =
       , category = GearsCategory
       , description = "Replacement 20-tooth bevel gear"
       }
+    , { name = "16T Reinforced Gear"
+      , file = "94925.dat"
+      , color = 7
+      , category = GearsCategory
+      , description = "16-tooth reinforced spur gear with axle hole"
+      }
+    , { name = "36T Double-Bevel Gear"
+      , file = "32498.dat"
+      , color = 7
+      , category = GearsCategory
+      , description = "36-tooth double-bevel gear"
+      }
+    , { name = "Knob Wheel"
+      , file = "32072.dat"
+      , color = 7
+      , category = GearsCategory
+      , description = "4-knob wheel; meshes at 90 degrees with another knob wheel"
+      }
 
     -- Beams
     , { name = "Beam 1x5"

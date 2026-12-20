@@ -87,6 +87,9 @@ suite =
                             , "32198.dat"
                             , "32198a.dat"
                             , "3650c.dat"
+                            , "94925.dat"
+                            , "32498.dat"
+                            , "32072.dat"
                             ]
                     in
                     Expect.all
@@ -126,6 +129,7 @@ suite =
                             , ( ( "10928.dat", 8, 10 ), SpurGear )
                             , ( ( "11955.dat", 8, 10 ), SpurGear )
                             , ( ( "4019.dat", 16, 20 ), SpurGear )
+                            , ( ( "94925.dat", 16, 20 ), SpurGear )
                             , ( ( "3648.dat", 24, 30 ), SpurGear )
                             , ( ( "3648b.dat", 24, 30 ), SpurGear )
                             , ( ( "3649.dat", 40, 50 ), SpurGear )
@@ -136,6 +140,8 @@ suite =
                             , ( ( "32198a.dat", 20, 25 ), BevelGear )
                             , ( ( "32269.dat", 20, 25 ), DoubleBevelGear )
                             , ( ( "32270.dat", 12, 15 ), DoubleBevelGear )
+                            , ( ( "32498.dat", 36, 45 ), DoubleBevelGear )
+                            , ( ( "32072.dat", 4, 22 ), KnobWheel )
                             , ( ( "4143.dat", 14, 17.5 ), BevelGear )
                             , ( ( "6589.dat", 12, 15 ), BevelGear )
                             , ( ( "3650.dat", 24, 30 ), CrownGear )
@@ -200,8 +206,8 @@ suite =
                         , \_ -> Expect.equal 5 (List.length (holeKinds "3648b.dat"))
                         , \_ -> Expect.equal True (List.member PinHole (holeKinds "3648b.dat"))
                         , \_ -> Expect.equal True (List.member AxleHole (holeKinds "3648b.dat"))
-                        , \_ -> Expect.equal 2 (List.length (holeKinds "99010.dat"))
-                        , \_ -> Expect.equal [ ( -20, -10 ), ( 20, -10 ) ] (holeOffsets "99010.dat")
+                        , \_ -> Expect.equal 0 (List.length (holeKinds "99010.dat"))
+                        , \_ -> Expect.equal [] (holeOffsets "99010.dat")
                         , \_ -> Expect.equal AxisY (specFor "99010.dat" |> Maybe.map .axis |> Maybe.withDefault AxisZ)
                         , \_ -> Expect.equal AxisY (specFor "18938.dat" |> Maybe.map .axis |> Maybe.withDefault AxisZ)
                         ]

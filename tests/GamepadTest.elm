@@ -15,8 +15,8 @@ import Html.Attributes as Attr
 import LDraw.Document as Document
 import Main exposing (Flags, Model, Msg(..), helpRows, init, update, view)
 import Set
-import Step
 import Studio.Core as Core
+import Studio.Step exposing (StepSize(..))
 import Test exposing (Test, describe, test)
 import Test.Html.Query as Query
 import Test.Html.Selector as Selector
@@ -291,7 +291,7 @@ suite =
                     , \_ -> Expect.equal deleted.studio.document bOnNothing.studio.document
                     , \_ -> Expect.equal 1 (List.length (Document.mainPlacements undoneDelete.studio.document))
                     , \_ -> Expect.equal 0 (List.length (Document.mainPlacements redoneDelete.studio.document))
-                    , \_ -> Expect.equal ( Step.HalfStud, Step.Bit, Step.Stud ) ( stepHalf.stepSize, stepBit.stepSize, stepStud.stepSize )
+                    , \_ -> Expect.equal ( HalfStud, Bit, Stud ) ( stepHalf.stepSize, stepBit.stepSize, stepStud.stepSize )
                     , \_ -> Expect.equal Core.GroupLockLocked (Core.groupLock groupedByR3.studio)
                     , \_ -> Expect.equal 2 (List.length (Document.mainPlacements ungroupedByR3.studio.document))
                     , \_ -> Expect.notEqual (matricesOf firstNudge) (matricesOf afterRepeatTick)
