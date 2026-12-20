@@ -1120,6 +1120,7 @@ flagsFor hash hintSeen coarse =
     , testApiEnabled = False
     , baseUrl = Nothing
     , playerName = Nothing
+    , reducedMotion = False
     , competition = Nothing
     }
 

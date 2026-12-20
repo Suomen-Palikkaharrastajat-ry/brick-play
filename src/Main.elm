@@ -112,6 +112,7 @@ import BuildGame
 import Bytes exposing (Bytes)
 import Competition exposing (Competition)
 import CompetitionExport
+import CompetitionStage
 import Data
 import Dict exposing (Dict)
 import EmbeddedParts
@@ -198,6 +199,7 @@ type alias Flags =
     , testApiEnabled : Bool
     , baseUrl : Maybe String
     , playerName : Maybe String
+    , reducedMotion : Bool
     , competition : Maybe { roomId : String, role : String }
     }
 
@@ -269,6 +271,7 @@ type alias Model =
     , participants : Dict String Participant
     , inspectedParticipant : Maybe String
     , competition : Maybe Competition
+    , reducedMotion : Bool
     , nowMillis : Int
     , motorSpeed : Float
     , requestedMotorIndex : Maybe Int
@@ -505,6 +508,13 @@ type Msg
     | ExtendTime
     | ExportMpd
     | ExportContactSheet
+    | ToggleRemote
+    | SetStageView CompetitionStage.View
+    | PinSpotlight (Maybe Int)
+    | StepSpotlight Int
+    | SetSpotlightInterval Int
+    | SetNamesShown Bool
+    | SpotlightSpin Float
     | TogglePresentation
     | ExitPresentation
     | InspectSeat (Maybe Int)
@@ -999,6 +1009,7 @@ init flags =
             , inspectedParticipant = Nothing
             , competition =
                 Maybe.map (\route -> Competition.init route.room route.role (Maybe.withDefault "" flags.playerName)) competitionRoute
+            , reducedMotion = flags.reducedMotion
             , nowMillis = 0
             , motorSpeed = motorRpm
             , requestedMotorIndex = Nothing
@@ -3357,6 +3368,7 @@ step msg model =
             case Decode.decodeValue BuildGame.eventDecoder value of
                 Ok event ->
                     competitionEvent event model
+                        |> andThenSpotlight
 
                 Err _ ->
                     ( model, Cmd.none )
@@ -3368,9 +3380,11 @@ step msg model =
             in
             competitionTick local
                 { model | competition = Maybe.map (\c -> { c | clockOffset = serverTime - local }) model.competition }
+                |> andThenSpotlight
 
         CompetitionTick posix ->
             competitionTick (Time.posixToMillis posix) model
+                |> andThenSpotlight
 
         NameDraftChanged draft ->
             ( mapCompetition (\c -> { c | nameDraft = draft }) model, Cmd.none )
@@ -3414,6 +3428,49 @@ step msg model =
                 Nothing ->
                     ( model, Cmd.none )
 
+        ToggleRemote ->
+            ( mapCompetition (\c -> { c | remoteOpen = not c.remoteOpen }) model, Cmd.none )
+
+        SetStageView stageView ->
+            ( model, hostStageCmd model [ ( "view", Encode.string (CompetitionStage.viewName stageView) ) ] )
+
+        PinSpotlight seat ->
+            ( model
+            , hostStageCmd model
+                [ ( "spotlightSeat", Maybe.map Encode.int seat |> Maybe.withDefault Encode.null ) ]
+            )
+
+        StepSpotlight direction ->
+            case model.competition of
+                Just c ->
+                    case CompetitionStage.neighbour direction (Competition.featured model.nowMillis c) (Competition.sortedSeats c) of
+                        Just seat ->
+                            ( model, hostStageCmd model [ ( "spotlightSeat", Encode.int seat ) ] )
+
+                        Nothing ->
+                            ( model, Cmd.none )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        SetSpotlightInterval ms ->
+            ( model, hostStageCmd model [ ( "intervalMs", Encode.int ms ) ] )
+
+        SetNamesShown shown ->
+            case model.competition of
+                Just c ->
+                    if Competition.isHost c then
+                        ( model, competitionCommand "setNamesShown" [ ( "shown", Encode.bool shown ) ] )
+
+                    else
+                        ( model, Cmd.none )
+
+                Nothing ->
+                    ( model, Cmd.none )
+
+        SpotlightSpin delta ->
+            spotlightSpin delta model
+
         ExportMpd ->
             case model.competition of
                 Just c ->
@@ -3435,18 +3492,20 @@ step msg model =
                 on =
                     Maybe.map (not << .presentation) model.competition |> Maybe.withDefault False
             in
-            ( mapCompetition (\c -> { c | presentation = on, inspected = Nothing }) model
-            , Cmd.batch
-                [ competitionCommand "fullscreen" [ ( "on", Encode.bool on ) ]
-                , Browser.Dom.getViewport
-                    |> Task.perform (\info -> WindowResized (round info.viewport.width) (round info.viewport.height))
-                ]
-            )
+            mapCompetition (\c -> { c | presentation = on, inspected = Nothing }) model
+                |> syncSpotlight
+                |> withCmd
+                    (Cmd.batch
+                        [ competitionCommand "fullscreen" [ ( "on", Encode.bool on ) ]
+                        , Browser.Dom.getViewport
+                            |> Task.perform (\info -> WindowResized (round info.viewport.width) (round info.viewport.height))
+                        ]
+                    )
 
         ExitPresentation ->
-            ( mapCompetition (\c -> { c | presentation = False }) model
-            , competitionCommand "fullscreen" [ ( "on", Encode.bool False ) ]
-            )
+            mapCompetition (\c -> { c | presentation = False }) model
+                |> syncSpotlight
+                |> withCmd (competitionCommand "fullscreen" [ ( "on", Encode.bool False ) ])
 
         InspectSeat Nothing ->
             ( mapCompetition (\c -> { c | inspected = Nothing }) model, Cmd.none )
@@ -3454,7 +3513,7 @@ step msg model =
         InspectSeat (Just seat) ->
             case model.competition |> Maybe.andThen (\c -> Dict.get seat c.seats) of
                 Just seatView ->
-                    showReadOnlyBuild seatView.bytes (mapCompetition (\c -> { c | inspected = Just seat }) model)
+                    showReadOnlyBuild seatView.bytes (mapCompetition (\c -> { c | inspected = Just seat, spotlightShown = Nothing }) model)
 
                 Nothing ->
                     ( model, Cmd.none )
@@ -4358,6 +4417,11 @@ subscriptions model =
             Just c ->
                 Sub.batch
                     [ Time.every 1000 CompetitionTick
+                    , if not model.reducedMotion && spotlightSeat model c /= Nothing then
+                        Browser.Events.onAnimationFrameDelta SpotlightSpin
+
+                      else
+                        Sub.none
                     , if c.presentation then
                         Browser.Events.onKeyDown
                             (Decode.field "key" Decode.string
@@ -4404,7 +4468,7 @@ view model =
                 case c.inspected |> Maybe.andThen (\seat -> Dict.get seat c.seats) of
                     Just seat ->
                         viewInspector model
-                            { name = seatTitle seat
+                            { name = Competition.gridLabel model.language c seat
                             , bricks = seat.bricks
                             , online = seat.online
                             , onBack = InspectSeat Nothing
@@ -7984,6 +8048,9 @@ isCompetitionMsg msg =
         InspectSeat _ ->
             True
 
+        SpotlightSpin _ ->
+            True
+
         _ ->
             False
 
@@ -8049,8 +8116,14 @@ competitionRoomEvent event c model =
     case event of
         BuildGame.WelcomeEvent welcome ->
             let
+                staged =
+                    { c | stage = Maybe.withDefault c.stage welcome.stage }
+                        -- A server without the names toggle sends every name
+                        -- it may: show what arrives.
+                        |> Competition.applyNames (Just (Maybe.withDefault True welcome.namesShown)) []
+
                 next =
-                    { c
+                    { staged
                         | kind = Just welcome.kind
                         , schedule = Just welcome.schedule
                         , status =
@@ -8124,7 +8197,7 @@ competitionRoomEvent event c model =
         BuildGame.SettingsChanged changed ->
             let
                 updated =
-                    set { c | schedule = Just changed.schedule }
+                    set (Competition.applyNames changed.namesShown [] { c | schedule = Just changed.schedule })
             in
             case Competition.extendedBy changed.schedule changed.now c of
                 Just minutes ->
@@ -8171,6 +8244,14 @@ competitionRoomEvent event c model =
 
         BuildGame.CountsEvent counts ->
             ( set { c | counts = Just counts }, Cmd.none )
+
+        BuildGame.StageEvent staged ->
+            -- Frames on one socket arrive in order, so the latest stage wins
+            -- (`v` can restart after the room object was evicted).
+            ( set (Competition.applyNames staged.namesShown [] { c | stage = staged.stage }), Cmd.none )
+
+        BuildGame.NamesEvent names ->
+            ( set (Competition.applyNames names.shown names.names c), Cmd.none )
 
         BuildGame.HostOk ->
             ( set { c | role = Competition.Host }, Cmd.none )
@@ -8403,9 +8484,172 @@ competitionTick local model =
             ( model, Cmd.none )
 
 
-seatTitle : Competition.SeatView -> String
-seatTitle seat =
-    seat.name ++ " #" ++ String.fromInt seat.seat
+
+-- ── Stage and spotlight (phase 2 F0/F1) ───────────────────────────────────────
+
+
+{-| How often the spotlight takes a newer model of the same build (the build
+keeps its camera; a new seat refits).
+-}
+spotlightRefreshMs : Int
+spotlightRefreshMs =
+    10000
+
+
+{-| Radians per millisecond the spotlight turns: one turn in about 16 s.
+-}
+spotlightSpinRate : Float
+spotlightSpinRate =
+    0.0004
+
+
+withCmd : Cmd Msg -> ( Model, Cmd Msg ) -> ( Model, Cmd Msg )
+withCmd extra ( model, cmd ) =
+    ( model, Cmd.batch [ cmd, extra ] )
+
+
+andThenSpotlight : ( Model, Cmd Msg ) -> ( Model, Cmd Msg )
+andThenSpotlight ( model, cmd ) =
+    syncSpotlight model |> withCmd cmd
+
+
+{-| The seat the presentation shows large: in presentation mode (also the
+host's own device), the stage on spotlight, after the waiting lobby, and some
+seat featured.
+-}
+spotlightSeat : Model -> Competition -> Maybe Competition.SeatView
+spotlightSeat model c =
+    let
+        started =
+            case Competition.phase model.nowMillis c of
+                Just (BuildGame.Building _) ->
+                    True
+
+                Just BuildGame.Finished ->
+                    True
+
+                _ ->
+                    False
+    in
+    if c.presentation && c.role /= Competition.Participant && c.stage.view == CompetitionStage.SpotlightView && started then
+        Competition.featured model.nowMillis c |> Maybe.andThen (\seat -> Dict.get seat c.seats)
+
+    else
+        Nothing
+
+
+{-| Keep the 3D view on the featured build: a new seat loads and refits once
+its parts are in; a newer model of the same seat reloads at most every
+`spotlightRefreshMs`, keeping the turning camera.
+-}
+syncSpotlight : Model -> ( Model, Cmd Msg )
+syncSpotlight model =
+    case model.competition of
+        Just c ->
+            case spotlightSeat model c of
+                Just seat ->
+                    let
+                        load refit =
+                            showReadOnlyBuild seat.bytes
+                                (mapCompetition
+                                    (\comp ->
+                                        { comp
+                                            | spotlightShown = Just { seat = seat.seat, modelAt = seat.modelAt, at = model.nowMillis }
+                                            , spotlightFit = refit || comp.spotlightFit
+                                        }
+                                    )
+                                    model
+                                )
+                                |> andThenFit
+                    in
+                    case c.spotlightShown of
+                        Just shown ->
+                            if shown.seat /= seat.seat then
+                                load True
+
+                            else if shown.modelAt /= seat.modelAt && model.nowMillis - shown.at >= spotlightRefreshMs then
+                                load False
+
+                            else
+                                spotlightFit model
+
+                        Nothing ->
+                            load True
+
+                Nothing ->
+                    if c.spotlightShown /= Nothing || c.spotlightFit then
+                        ( mapCompetition (\comp -> { comp | spotlightShown = Nothing, spotlightFit = False }) model, Cmd.none )
+
+                    else
+                        ( model, Cmd.none )
+
+        Nothing ->
+            ( model, Cmd.none )
+
+
+andThenFit : ( Model, Cmd Msg ) -> ( Model, Cmd Msg )
+andThenFit ( model, cmd ) =
+    spotlightFit model |> withCmd cmd
+
+
+{-| Frame a newly featured build once its parts have loaded (the bounds are
+unknown until then).
+-}
+spotlightFit : Model -> ( Model, Cmd Msg )
+spotlightFit model =
+    case model.competition of
+        Just c ->
+            if c.spotlightFit && model.studio.viewport.modelBounds /= Nothing then
+                let
+                    ( fitted, fitCmd ) =
+                        Core.fitView model.studio
+                in
+                ( mapCompetition (\comp -> { comp | spotlightFit = False }) { model | studio = fitted }
+                , Cmd.map StudioMsg fitCmd
+                )
+
+            else
+                ( model, Cmd.none )
+
+        Nothing ->
+            ( model, Cmd.none )
+
+
+{-| One animation frame of the slowly turning spotlight (never with reduced
+motion: then the subscription is off).
+-}
+spotlightSpin : Float -> Model -> ( Model, Cmd Msg )
+spotlightSpin delta model =
+    case model.competition |> Maybe.andThen (\c -> spotlightSeat model c) of
+        Just _ ->
+            let
+                ( fitted, fitCmd ) =
+                    spotlightFit model
+            in
+            if model.reducedMotion then
+                ( fitted, fitCmd )
+
+            else
+                ( { fitted | studio = Core.orbitCamera (min 100 delta * spotlightSpinRate) 0 1 fitted.studio }, fitCmd )
+
+        Nothing ->
+            ( model, Cmd.none )
+
+
+{-| A host's `stage_set` (the server checks the host key).
+-}
+hostStageCmd : Model -> List ( String, Encode.Value ) -> Cmd Msg
+hostStageCmd model patch =
+    case model.competition of
+        Just c ->
+            if Competition.isHost c then
+                competitionCommand "stageSet" [ ( "patch", Encode.object patch ) ]
+
+            else
+                Cmd.none
+
+        Nothing ->
+            Cmd.none
 
 
 competitionPhaseText : Language -> BuildGame.Phase -> String
@@ -8471,6 +8715,17 @@ competitionTimerPill model =
                     [ FeatherIcons.clock |> FeatherIcons.withSize 14 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ]
                     , text (competitionPhaseText model.language phase)
                     , competitionSaveState model c phase
+                    , if String.isEmpty c.name then
+                        text ""
+
+                      else
+                        -- Your own name, even while the host hides names from everyone else.
+                        span
+                            [ Attr.attribute "data-testid" "competition-own-name"
+                            , Attr.style "font-weight" "600"
+                            , Attr.style "opacity" "0.9"
+                            ]
+                            [ text ("· " ++ c.name) ]
                     ]
 
             else
@@ -8638,7 +8893,7 @@ competitionNamePrompt model =
                         [ h2 [ Attr.id "name-prompt-title", Attr.style "font-size" "18px", Attr.style "font-weight" "700", Attr.style "margin" "0" ]
                             [ text (t "Mikä on nimesi?" "What is your name?") ]
                         , p [ Attr.style "font-size" "13px", Attr.style "margin" "0", Attr.style "color" "var(--color-text-muted)" ]
-                            [ text (t "Nimesi näkyy kisan ruudukossa." "Your name shows on the competition grid.") ]
+                            [ text (t "Järjestäjä päättää, milloin nimet näytetään muille." "The host decides when names are shown to others.") ]
                         , input
                             [ Attr.type_ "text"
                             , Attr.attribute "data-testid" "name-input"
@@ -8755,10 +9010,32 @@ viewCompetitionGrid model c =
 
                   else
                     text ""
+                , if isHost then
+                    gridButtonWith
+                        [ Attr.attribute "aria-expanded"
+                            (if c.remoteOpen then
+                                "true"
+
+                             else
+                                "false"
+                            )
+                        ]
+                        "stage-remote-toggle"
+                        FeatherIcons.sliders
+                        (t "Ohjaa esitystä" "Presentation remote")
+                        (Just ToggleRemote)
+
+                  else
+                    text ""
                 , competitionExportButtons model c
                 , gridButton "copy-competition-link" FeatherIcons.link (t "Kopioi osallistujan linkki" "Copy participant link") (CopyText (Competition.participantUrl model.baseUrl c))
                 , gridButton "presentation-toggle" FeatherIcons.maximize (t "Esitystila" "Presentation") TogglePresentation
                 ]
+            , if isHost && c.remoteOpen then
+                stageRemote model c
+
+              else
+                text ""
             , case c.status of
                 Competition.NotFound ->
                     gridNotice (t "Kisaa ei löydy" "Competition not found") (t "Tarkista linkki." "Check the link.")
@@ -8953,7 +9230,7 @@ exportMpdCmd lang c =
                 { title = exportTitle lang c
                 , room = c.room
                 , entries =
-                    Competition.exportEntries c
+                    Competition.exportEntries lang c
                         |> List.map (\e -> { seat = e.seat, label = e.label, bytes = e.bytes })
                 }
     in
@@ -8968,7 +9245,7 @@ contactSheetCmd : Language -> Competition -> Cmd Msg
 contactSheetCmd lang c =
     let
         entries =
-            Competition.exportEntries c
+            Competition.exportEntries lang c
 
         count =
             List.length entries
@@ -9001,7 +9278,16 @@ contactSheetCmd lang c =
                 (\e ->
                     Encode.object
                         [ ( "label", Encode.string e.label )
-                        , ( "detail", Encode.string ("#" ++ String.fromInt e.seat ++ " · " ++ bricksText lang e.bricks) )
+                        , ( "detail"
+                          , Encode.string
+                                (if c.namesShown then
+                                    "#" ++ String.fromInt e.seat ++ " · " ++ bricksText lang e.bricks
+
+                                 else
+                                    -- The seat number tells the join order: not while names are hidden.
+                                    bricksText lang e.bricks
+                                )
+                          )
                         , ( "thumb", Encode.string e.thumbnail )
                         ]
                 )
@@ -9108,7 +9394,7 @@ competitionCard model c width seat =
                     )
                 ]
             , dimmed = not seat.online
-            , name = seatTitle seat
+            , name = Competition.gridLabel model.language c seat
             , bricks = seat.bricks
             , thumbnail = seat.thumbnail
             , online = seat.online
@@ -9170,7 +9456,7 @@ competitionKickConfirm model c =
                     , Attr.style "color" "var(--color-text-primary)"
                     ]
                     [ p [ Attr.style "margin" "0", Attr.style "font-weight" "600" ]
-                        [ text (t "Poistetaanko " "Remove " ++ seatTitle seat ++ t " kisasta? Paikka vapautuu, eikä sama laite voi palata." " from the competition? The seat is freed and the same device cannot come back.") ]
+                        [ text (t "Poistetaanko " "Remove " ++ Competition.gridLabel model.language c seat ++ t " kisasta? Paikka vapautuu, eikä sama laite voi palata." " from the competition? The seat is freed and the same device cannot come back.") ]
                     , div [ Attr.style "display" "flex", Attr.style "gap" "8px", Attr.style "justify-content" "flex-end" ]
                         [ button [ Attr.type_ "button", Attr.attribute "data-testid" "kick-cancel", onClick (ConfirmKick Nothing), Attr.style "min-height" "36px", Attr.style "padding" "6px 12px" ]
                             [ text (t "Peruuta" "Cancel") ]
@@ -9258,9 +9544,20 @@ viewPresentation model c =
 
                 _ ->
                     False
+
+        spotlight =
+            spotlightSeat model c
     in
     div
         [ Attr.attribute "data-testid" "competition-presentation"
+        , Attr.attribute "data-stage-view"
+            (case spotlight of
+                Just _ ->
+                    "spotlight"
+
+                Nothing ->
+                    "grid"
+            )
         , Attr.style "position" "fixed"
         , Attr.style "inset" "0"
         , Attr.style "overflow" "hidden"
@@ -9270,8 +9567,30 @@ viewPresentation model c =
         , Attr.style "display" "flex"
         , Attr.style "flex-direction" "column"
         ]
-        [ header
+        [ case spotlight of
+            Just _ ->
+                div
+                    [ Attr.attribute "data-testid" "spotlight-canvas"
+                    , Attr.style "position" "absolute"
+                    , Attr.style "inset" "0"
+                    , Attr.style "z-index" "0"
+                    ]
+                    [ Html.map StudioMsg (viewCanvas model) ]
+
+            Nothing ->
+                text ""
+        , header
             [ Attr.style "height" (String.fromInt headerPx ++ "px")
+            , Attr.style "position" "relative"
+            , Attr.style "z-index" "2"
+            , Attr.style "background"
+                (case spotlight of
+                    Just _ ->
+                        "linear-gradient(rgba(5, 19, 29, 0.85), rgba(5, 19, 29, 0))"
+
+                    Nothing ->
+                        "transparent"
+                )
             , Attr.style "display" "flex"
             , Attr.style "align-items" "center"
             , Attr.style "gap" "24px"
@@ -9357,24 +9676,371 @@ viewPresentation model c =
                 ]
                 [ FeatherIcons.minimize |> FeatherIcons.withSize 18 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ] ]
             ]
-        , if waiting then
-            presentationLobby model c (height - headerPx) shortUrl url
+        , case spotlight of
+            Just featured ->
+                spotlightOverlay model c featured height
 
-          else
-            div
-                [ Attr.attribute "data-testid" "presentation-grid"
-                , Attr.attribute "data-cols" (String.fromInt fit.cols)
+            Nothing ->
+                if waiting then
+                    presentationLobby model c (height - headerPx) shortUrl url
+
+                else
+                    div
+                        [ Attr.attribute "data-testid" "presentation-grid"
+                        , Attr.attribute "data-cols" (String.fromInt fit.cols)
+                        , Attr.style "flex" "1"
+                        , Attr.style "display" "grid"
+                        , Attr.style "grid-template-columns" ("repeat(" ++ String.fromInt fit.cols ++ ", " ++ String.fromInt fit.cardWidth ++ "px)")
+                        , Attr.style "gap" "8px"
+                        , Attr.style "padding" (String.fromInt pad ++ "px")
+                        , Attr.style "justify-content" "center"
+                        , Attr.style "align-content" "start"
+                        , Attr.style "overflow" "hidden"
+                        ]
+                        (List.map (competitionCard model c (Just fit.cardWidth)) seats)
+        ]
+
+
+{-| The spotlight over the turning 3D build: the build's label and bricks, and
+a strip of every build with the featured one marked, plus pinned/auto-rotation.
+-}
+spotlightOverlay : Model -> Competition -> Competition.SeatView -> Int -> Html Msg
+spotlightOverlay model c featured height =
+    let
+        labelPx =
+            clamp 20 72 (height // 14)
+
+        thumbPx =
+            clamp 36 96 (height // 12)
+
+        strip =
+            CompetitionStage.eligible (Competition.sortedSeats c)
+    in
+    div
+        [ Attr.attribute "data-testid" "competition-spotlight"
+        , Attr.attribute "data-seat" (String.fromInt featured.seat)
+        , Attr.style "position" "relative"
+        , Attr.style "z-index" "1"
+        , Attr.style "flex" "1"
+        , Attr.style "display" "flex"
+        , Attr.style "flex-direction" "column"
+        , Attr.style "justify-content" "flex-end"
+        , Attr.style "gap" "12px"
+        , Attr.style "padding" "16px"
+        , Attr.style "pointer-events" "none"
+        , Attr.style "background" "linear-gradient(rgba(5, 19, 29, 0) 60%, rgba(5, 19, 29, 0.85))"
+        ]
+        [ div [ Attr.style "display" "flex", Attr.style "flex-direction" "column", Attr.style "gap" "4px" ]
+            [ div
+                [ Attr.attribute "data-testid" "spotlight-label"
+                , Attr.style "font-size" (String.fromInt labelPx ++ "px")
+                , Attr.style "font-weight" "800"
+                , Attr.style "line-height" "1.1"
+                , Attr.style "overflow-wrap" "anywhere"
+                , Attr.style "text-shadow" "0 2px 8px rgba(0, 0, 0, 0.6)"
+                ]
+                [ text (Competition.seatLabel model.language c featured) ]
+            , div
+                [ Attr.style "font-size" (String.fromInt (max 14 (labelPx // 2)) ++ "px")
+                , Attr.style "opacity" "0.8"
+                ]
+                [ text (bricksText model.language featured.bricks) ]
+            ]
+        , div [ Attr.style "display" "flex", Attr.style "align-items" "flex-end", Attr.style "gap" "12px" ]
+            [ div
+                [ Attr.attribute "data-testid" "spotlight-strip"
                 , Attr.style "flex" "1"
-                , Attr.style "display" "grid"
-                , Attr.style "grid-template-columns" ("repeat(" ++ String.fromInt fit.cols ++ ", " ++ String.fromInt fit.cardWidth ++ "px)")
-                , Attr.style "gap" "8px"
-                , Attr.style "padding" (String.fromInt pad ++ "px")
-                , Attr.style "justify-content" "center"
-                , Attr.style "align-content" "start"
+                , Attr.style "display" "flex"
+                , Attr.style "gap" "6px"
                 , Attr.style "overflow" "hidden"
                 ]
-                (List.map (competitionCard model c (Just fit.cardWidth)) seats)
+                (List.map
+                    (\seat ->
+                        let
+                            current =
+                                seat.seat == featured.seat
+                        in
+                        div
+                            [ Attr.attribute "data-testid" "spotlight-strip-item"
+                            , Attr.attribute "data-seat" (String.fromInt seat.seat)
+                            , Attr.attribute "data-current"
+                                (if current then
+                                    "true"
+
+                                 else
+                                    "false"
+                                )
+                            , Attr.style "flex-shrink" "0"
+                            , Attr.style "width" (String.fromInt (thumbPx * 4 // 3) ++ "px")
+                            , Attr.style "height" (String.fromInt thumbPx ++ "px")
+                            , Attr.style "border"
+                                (if current then
+                                    "3px solid #facc15"
+
+                                 else
+                                    "1px solid rgba(255, 255, 255, 0.25)"
+                                )
+                            , Attr.style "opacity"
+                                (if current then
+                                    "1"
+
+                                 else
+                                    "0.6"
+                                )
+                            , Attr.style "background" "rgba(255, 255, 255, 0.08)"
+                            , Attr.style "box-sizing" "border-box"
+                            ]
+                            (if String.isEmpty seat.thumbnail then
+                                []
+
+                             else
+                                [ Html.img
+                                    [ Attr.src seat.thumbnail
+                                    , Attr.alt ""
+                                    , Attr.style "width" "100%"
+                                    , Attr.style "height" "100%"
+                                    , Attr.style "object-fit" "contain"
+                                    ]
+                                    []
+                                ]
+                            )
+                    )
+                    strip
+                )
+            , div
+                [ Attr.attribute "data-testid" "spotlight-mode"
+                , Attr.attribute "data-pinned"
+                    (if c.stage.spotlight.seat /= Nothing then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , Attr.style "display" "inline-flex"
+                , Attr.style "align-items" "center"
+                , Attr.style "gap" "6px"
+                , Attr.style "font-size" (String.fromInt (max 14 (labelPx // 2)) ++ "px")
+                , Attr.style "opacity" "0.8"
+                , Attr.style "white-space" "nowrap"
+                ]
+                (case c.stage.spotlight.seat of
+                    Just _ ->
+                        [ FeatherIcons.mapPin |> FeatherIcons.withSize 18 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ]
+                        , text (pickText model.language "Kiinnitetty" "Pinned")
+                        ]
+
+                    Nothing ->
+                        [ FeatherIcons.refreshCw |> FeatherIcons.withSize 18 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ]
+                        , text (String.fromInt (c.stage.spotlight.intervalMs // 1000) ++ " s")
+                        ]
+                )
+            ]
         ]
+
+
+pickText : Language -> String -> String -> String
+pickText lang fi en =
+    case lang of
+        Fi ->
+            fi
+
+        En ->
+            en
+
+
+{-| The host's presentation remote: what the projector shows (grid or
+spotlight), the spotlight's build (previous / next / pin / auto-rotation and its
+interval) and the names toggle. Under 640 px it is a bottom sheet, so the host
+steers from a phone while the projector follows on the spectator link.
+-}
+stageRemote : Model -> Competition -> Html Msg
+stageRemote model c =
+    let
+        t =
+            pickText model.language
+
+        narrow =
+            model.windowWidth > 0 && model.windowWidth < 640
+
+        stage =
+            c.stage
+
+        featured =
+            Competition.featured model.nowMillis c |> Maybe.andThen (\seat -> Dict.get seat c.seats)
+
+        pinned =
+            stage.spotlight.seat /= Nothing
+
+        hasBuilds =
+            not (List.isEmpty (CompetitionStage.eligible (Competition.sortedSeats c)))
+
+        section title children =
+            div [ Attr.style "display" "flex", Attr.style "flex-direction" "column", Attr.style "gap" "6px" ]
+                (div [ Attr.style "font-size" "12px", Attr.style "font-weight" "700", Attr.style "opacity" "0.7", Attr.style "text-transform" "uppercase", Attr.style "letter-spacing" "0.05em" ]
+                    [ text title ]
+                    :: children
+                )
+
+        row =
+            div [ Attr.style "display" "flex", Attr.style "flex-wrap" "wrap", Attr.style "align-items" "center", Attr.style "gap" "6px" ]
+    in
+    div
+        ([ Attr.attribute "data-testid" "stage-remote"
+         , Attr.attribute "role" "region"
+         , Attr.attribute "aria-label" (t "Ohjaa esitystä" "Presentation remote")
+         , Attr.style "display" "flex"
+         , Attr.style "flex-direction" "column"
+         , Attr.style "gap" "12px"
+         , Attr.style "padding" "12px 16px"
+         , Attr.style "background" "color-mix(in srgb, var(--color-bg-dark) 92%, white)"
+         , Attr.style "border-bottom" "1px solid rgba(255, 255, 255, 0.1)"
+         ]
+            ++ (if narrow then
+                    [ Attr.style "position" "fixed"
+                    , Attr.style "left" "0"
+                    , Attr.style "right" "0"
+                    , Attr.style "bottom" "0"
+                    , Attr.style "z-index" "40"
+                    , Attr.style "max-height" "70vh"
+                    , Attr.style "overflow-y" "auto"
+                    , Attr.style "border-top" "1px solid rgba(255, 255, 255, 0.2)"
+                    , Attr.style "border-radius" "12px 12px 0 0"
+                    , Attr.style "box-shadow" "0 -10px 25px rgba(0, 0, 0, 0.4)"
+                    ]
+
+                else
+                    []
+               )
+        )
+        [ section (t "Näkymä" "View")
+            [ row
+                [ remoteChip "stage-view-grid" FeatherIcons.grid (t "Ruudukko" "Grid") (stage.view == CompetitionStage.GridView) (Just (SetStageView CompetitionStage.GridView))
+                , remoteChip "stage-view-spotlight" FeatherIcons.monitor (t "Esittely" "Spotlight") (stage.view == CompetitionStage.SpotlightView) (Just (SetStageView CompetitionStage.SpotlightView))
+                ]
+            ]
+        , section (t "Esittely" "Spotlight")
+            [ row
+                [ remoteChip "spotlight-prev" FeatherIcons.chevronLeft (t "Edellinen" "Previous") False (whenTrue hasBuilds (StepSpotlight -1))
+                , span
+                    [ Attr.attribute "data-testid" "spotlight-current"
+                    , Attr.style "min-width" "8rem"
+                    , Attr.style "font-weight" "700"
+                    , Attr.style "overflow-wrap" "anywhere"
+                    ]
+                    [ text (Maybe.map (Competition.gridLabel model.language c) featured |> Maybe.withDefault "–") ]
+                , remoteChip "spotlight-next" FeatherIcons.chevronRight (t "Seuraava" "Next") False (whenTrue hasBuilds (StepSpotlight 1))
+                ]
+            , row
+                [ if pinned then
+                    remoteChip "spotlight-pin" FeatherIcons.refreshCw (t "Vaihda automaattisesti" "Rotate automatically") False (Just (PinSpotlight Nothing))
+
+                  else
+                    remoteChip "spotlight-pin" FeatherIcons.mapPin (t "Kiinnitä" "Pin") False (Maybe.map (\seat -> PinSpotlight (Just seat.seat)) featured)
+                ]
+            , row
+                (span [ Attr.style "font-size" "13px", Attr.style "opacity" "0.75" ] [ text (t "Vaihtoväli" "Interval") ]
+                    :: List.map
+                        (\ms ->
+                            remoteChip ("spotlight-interval-" ++ String.fromInt ms)
+                                FeatherIcons.clock
+                                (String.fromInt (ms // 1000) ++ " s")
+                                (stage.spotlight.intervalMs == ms)
+                                (Just (SetSpotlightInterval ms))
+                        )
+                        CompetitionStage.intervals
+                )
+            ]
+        , section (t "Nimet" "Names")
+            [ button
+                [ Attr.type_ "button"
+                , Attr.attribute "data-testid" "names-toggle"
+                , Attr.attribute "role" "switch"
+                , Attr.attribute "aria-checked"
+                    (if c.namesShown then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , onClick (SetNamesShown (not c.namesShown))
+                , Attr.style "display" "inline-flex"
+                , Attr.style "align-items" "center"
+                , Attr.style "gap" "8px"
+                , Attr.style "align-self" "flex-start"
+                , Attr.style "min-height" "40px"
+                , Attr.style "padding" "6px 14px"
+                , Attr.style "border-radius" "9999px"
+                , Attr.style "border" "1px solid rgba(255, 255, 255, 0.25)"
+                , Attr.style "background"
+                    (if c.namesShown then
+                        "#059669"
+
+                     else
+                        "rgba(255, 255, 255, 0.08)"
+                    )
+                , Attr.style "color" "var(--color-text-on-dark)"
+                , Attr.style "font-size" "14px"
+                , Attr.style "font-weight" "700"
+                , Attr.style "cursor" "pointer"
+                ]
+                [ (if c.namesShown then
+                    FeatherIcons.eye
+
+                   else
+                    FeatherIcons.eyeOff
+                  )
+                    |> FeatherIcons.withSize 16
+                    |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ]
+                , text (t "Näytä nimet muille" "Show names to everyone")
+                ]
+            , span [ Attr.attribute "data-testid" "names-hint", Attr.style "font-size" "13px", Attr.style "opacity" "0.75" ]
+                [ text
+                    (if c.namesShown then
+                        t "Nimet näkyvät kaikille." "Names are visible to everyone."
+
+                     else
+                        t "Nimet on piilotettu: muut näkevät vain \"Rakennelma N\"." "Names are hidden: everyone else sees only \"Build N\"."
+                    )
+                ]
+            ]
+        ]
+
+
+whenTrue : Bool -> Msg -> Maybe Msg
+whenTrue condition msg =
+    if condition then
+        Just msg
+
+    else
+        Nothing
+
+
+{-| A remote button: `pressed` marks the current choice, `Nothing` disables it.
+Large enough to hit on a phone.
+-}
+remoteChip : String -> FeatherIcons.Icon -> String -> Bool -> Maybe Msg -> Html Msg
+remoteChip testId icon label pressed maybeMsg =
+    gridButtonWith
+        [ Attr.attribute "aria-pressed"
+            (if pressed then
+                "true"
+
+             else
+                "false"
+            )
+        , Attr.style "min-height" "40px"
+        , Attr.style "background"
+            (if pressed then
+                "#2563eb"
+
+             else
+                "rgba(255, 255, 255, 0.08)"
+            )
+        ]
+        testId
+        icon
+        label
+        maybeMsg
 
 
 presentationQrBadge : Int -> String -> Html Msg
@@ -9461,7 +10127,7 @@ presentationLobby model c bodyHeight shortUrl url =
                             , Attr.style "background" "rgba(255, 255, 255, 0.12)"
                             , Attr.style "font-size" "clamp(12px, 2vh, 24px)"
                             ]
-                            [ text (seatTitle seat) ]
+                            [ text (Competition.seatLabel model.language c seat) ]
                     )
                     (Competition.sortedSeats c)
                 )

@@ -26,6 +26,7 @@ the server messages, names, and the spectator grid layout.
 
 -}
 
+import CompetitionStage exposing (Stage)
 import Json.Decode as Decode exposing (Decoder)
 import Time
 
@@ -317,6 +318,8 @@ type alias Welcome =
     , schedule : Schedule
     , seatsTaken : Int
     , starterBytes : List Int
+    , stage : Maybe Stage
+    , namesShown : Maybe Bool
     }
 
 
@@ -335,11 +338,13 @@ type alias Joined =
 
 
 {-| A seat as spectators see it. The first one is full; later ones are partial:
-the build and the thumbnail come only when they changed.
+the build and the thumbnail come only when they changed. `name` is absent while
+the host hides names (phase 2 F2); `anon` is the seat's display number.
 -}
 type alias SeatUpdate =
     { seat : Int
-    , name : String
+    , name : Maybe String
+    , anon : Maybe Int
     , online : Bool
     , bricks : Int
     , modelAt : Maybe Int
@@ -374,7 +379,9 @@ type Event
     = WelcomeEvent Welcome
     | JoinedEvent Joined
     | Resync { bytes : List Int, modelAt : Maybe Int }
-    | SettingsChanged { now : Int, schedule : Schedule }
+    | SettingsChanged { now : Int, schedule : Schedule, namesShown : Maybe Bool }
+    | StageEvent { stage : Stage, namesShown : Maybe Bool }
+    | NamesEvent { shown : Maybe Bool, names : List { seat : Int, name : String } }
     | Seat SeatUpdate
     | SeatRemoved Int
     | CountsEvent Counts
@@ -401,13 +408,15 @@ eventOfType : String -> Decoder Event
 eventOfType kind =
     case kind of
         "welcome" ->
-            Decode.map6 Welcome
-                (Decode.field "roomId" Decode.string)
-                (Decode.field "now" Decode.int)
-                (Decode.field "kind" kindDecoder)
-                (Decode.field "settings" scheduleDecoder)
-                (optional "seatsTaken" Decode.int |> Decode.map (Maybe.withDefault 0))
-                (optional "starterBytes" bytesDecoder |> Decode.map (Maybe.withDefault []))
+            Decode.succeed Welcome
+                |> andMap (Decode.field "roomId" Decode.string)
+                |> andMap (Decode.field "now" Decode.int)
+                |> andMap (Decode.field "kind" kindDecoder)
+                |> andMap (Decode.field "settings" scheduleDecoder)
+                |> andMap (optional "seatsTaken" Decode.int |> Decode.map (Maybe.withDefault 0))
+                |> andMap (optional "starterBytes" bytesDecoder |> Decode.map (Maybe.withDefault []))
+                |> andMap (optional "stage" CompetitionStage.decoder)
+                |> andMap namesShownAnywhere
                 |> Decode.map WelcomeEvent
 
         "joined" ->
@@ -428,20 +437,44 @@ eventOfType kind =
                 (optional "modelAt" Decode.int)
 
         "settings" ->
-            Decode.map2 (\now schedule -> SettingsChanged { now = now, schedule = schedule })
+            Decode.map3 (\now schedule shown -> SettingsChanged { now = now, schedule = schedule, namesShown = shown })
                 (Decode.field "now" Decode.int)
                 (Decode.field "settings" scheduleDecoder)
+                namesShownAnywhere
+
+        "stage" ->
+            Decode.map2 (\stage shown -> StageEvent { stage = stage, namesShown = shown })
+                (Decode.oneOf [ Decode.field "stage" CompetitionStage.decoder, CompetitionStage.decoder ])
+                namesShownAnywhere
+
+        "names" ->
+            Decode.map2 (\shown names -> NamesEvent { shown = shown, names = names })
+                (Decode.oneOf
+                    [ Decode.field "shown" Decode.bool |> Decode.map Just
+                    , CompetitionStage.namesShownDecoder
+                    ]
+                )
+                (optional "names"
+                    (Decode.list
+                        (Decode.map2 (\seat name -> { seat = seat, name = name })
+                            (Decode.field "seat" Decode.int)
+                            (Decode.field "name" Decode.string)
+                        )
+                    )
+                    |> Decode.map (Maybe.withDefault [])
+                )
 
         "seat" ->
-            Decode.map8 SeatUpdate
-                (Decode.field "seat" Decode.int)
-                (Decode.field "name" Decode.string)
-                (optional "online" Decode.bool |> Decode.map (Maybe.withDefault False))
-                (optional "bricks" Decode.int |> Decode.map (Maybe.withDefault 0))
-                (optional "modelAt" Decode.int)
-                (optional "bytes" bytesDecoder)
-                (optional "thumbAt" Decode.int)
-                (optional "thumb" Decode.string)
+            Decode.succeed SeatUpdate
+                |> andMap (Decode.field "seat" Decode.int)
+                |> andMap (optional "name" Decode.string)
+                |> andMap (optional "anon" Decode.int)
+                |> andMap (optional "online" Decode.bool |> Decode.map (Maybe.withDefault False))
+                |> andMap (optional "bricks" Decode.int |> Decode.map (Maybe.withDefault 0))
+                |> andMap (optional "modelAt" Decode.int)
+                |> andMap (optional "bytes" bytesDecoder)
+                |> andMap (optional "thumbAt" Decode.int)
+                |> andMap (optional "thumb" Decode.string)
                 |> Decode.map Seat
 
         "seat_removed" ->
@@ -490,6 +523,35 @@ eventOfType kind =
 
         other ->
             Decode.succeed (Unknown other)
+
+
+andMap : Decoder a -> Decoder (a -> b) -> Decoder b
+andMap =
+    Decode.map2 (|>)
+
+
+{-| The names toggle, wherever the server put it: at the top of the message,
+in its `settings` or in its `stage`.
+-}
+namesShownAnywhere : Decoder (Maybe Bool)
+namesShownAnywhere =
+    Decode.map3
+        (\top settings stage ->
+            case top of
+                Just _ ->
+                    top
+
+                Nothing ->
+                    case settings of
+                        Just _ ->
+                            settings
+
+                        Nothing ->
+                            stage
+        )
+        CompetitionStage.namesShownDecoder
+        (optional "settings" CompetitionStage.namesShownDecoder |> Decode.map (Maybe.andThen identity))
+        (optional "stage" CompetitionStage.namesShownDecoder |> Decode.map (Maybe.andThen identity))
 
 
 optional : String -> Decoder a -> Decoder (Maybe a)

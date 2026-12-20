@@ -10,6 +10,7 @@ import Dict
 import Expect
 import Html
 import Html.Attributes
+import I18n
 import Json.Encode as Encode
 import LDraw.Document as Document
 import Link
@@ -31,6 +32,8 @@ suite =
         , spectatorTests
         , extendTests
         , exportTests
+        , stageTests
+        , namesTests
         ]
 
 
@@ -57,6 +60,7 @@ flags hash competition =
     , testApiEnabled = False
     , baseUrl = Just "https://example.com/"
     , playerName = Just "Aino"
+    , reducedMotion = False
     , competition = competition
     }
 
@@ -443,7 +447,7 @@ spectatorTests =
                             |> seat [ ( "online", Encode.bool False ) ]
                 in
                 Expect.equal
-                    (Just { seat = 3, name = "Veeti", online = False, bricks = 2, bytes = [ 2 ], thumbnail = "data:image/webp;base64,AA", modelAt = Nothing })
+                    (Just { seat = 3, name = Just "Veeti", anon = Nothing, online = False, bricks = 2, bytes = [ 2 ], thumbnail = "data:image/webp;base64,AA", modelAt = Nothing })
                     (watched.competition |> Maybe.andThen (\c -> Dict.get 3 c.seats))
         , test "seat_removed drops the card" <|
             \_ ->
@@ -574,12 +578,12 @@ extendTests =
         , test "the host's presentation keeps the button; a spectator's doesn't" <|
             \_ ->
                 let
-                    presenting m =
+                    presentAt m =
                         m |> at (startAt + 60000) |> update TogglePresentation |> Tuple.first
                 in
                 Expect.all
-                    [ \_ -> shows True "extend-time" (presenting host)
-                    , \_ -> shows False "extend-time" (presenting spectator)
+                    [ \_ -> shows True "extend-time" (presentAt host)
+                    , \_ -> shows False "extend-time" (presentAt spectator)
                     ]
                     ()
         , test "enabled below the cap" <|
@@ -698,7 +702,7 @@ exportTests =
                     |> seat [ ( "bytes", Encode.list Encode.int [ 1, 2 ] ), ( "thumb", Encode.string "data:image/webp;base64,AA" ) ]
                     |> send [ ( "type", Encode.string "seat" ), ( "seat", Encode.int 4 ), ( "name", Encode.string "Eetu" ), ( "online", Encode.bool True ) ]
                     |> .competition
-                    |> Maybe.map Competition.exportEntries
+                    |> Maybe.map (Competition.exportEntries I18n.En)
                     |> Expect.equal
                         (Just [ { seat = 3, label = "Veeti", bricks = 2, bytes = [ 1, 2 ], thumbnail = "data:image/webp;base64,AA" } ])
         ]
@@ -707,3 +711,326 @@ exportTests =
 attr : String -> Html.Attribute msg
 attr =
     Html.Attributes.attribute "data-testid"
+
+
+
+-- ── Phase 2 stage 2: stage, spotlight, names toggle ──────────────────────────
+
+
+{-| A seat with a display number and a build, no name (names hidden).
+-}
+anonSeat : Int -> Int -> List ( String, Encode.Value ) -> Model -> Model
+anonSeat seatNo anon extra =
+    send
+        ([ ( "type", Encode.string "seat" )
+         , ( "seat", Encode.int seatNo )
+         , ( "anon", Encode.int anon )
+         , ( "online", Encode.bool True )
+         , ( "bricks", Encode.int 2 )
+         , ( "modelAt", Encode.int (startAt + seatNo) )
+         , ( "bytes", Encode.list Encode.int [ seatNo ] )
+         ]
+            ++ extra
+        )
+
+
+stageFrame : List ( String, Encode.Value ) -> Model -> Model
+stageFrame spotlight =
+    send
+        [ ( "type", Encode.string "stage" )
+        , ( "v", Encode.int 1 )
+        , ( "view", Encode.string "spotlight" )
+        , ( "spotlight", Encode.object spotlight )
+        ]
+
+
+auto8 : List ( String, Encode.Value )
+auto8 =
+    [ ( "seat", Encode.null ), ( "since", Encode.int startAt ), ( "intervalMs", Encode.int 8000 ) ]
+
+
+namesFrame : Bool -> List ( Int, String ) -> Model -> Model
+namesFrame shown names =
+    send
+        [ ( "type", Encode.string "names" )
+        , ( "shown", Encode.bool shown )
+        , ( "names", Encode.list (\( n, name ) -> Encode.object [ ( "seat", Encode.int n ), ( "name", Encode.string name ) ]) names )
+        ]
+
+
+{-| Two builds: seat 1 shows as "Build 5", seat 2 as "Build 2"; the spotlight
+order (by display number) is seat 2, then seat 1.
+-}
+twoBuilds : Model -> Model
+twoBuilds =
+    anonSeat 1 5 [] >> anonSeat 2 2 []
+
+
+present : Model -> Model
+present m =
+    Tuple.first (update TogglePresentation m)
+
+
+spotlightOf : Model -> Maybe Int
+spotlightOf m =
+    m.competition |> Maybe.andThen .spotlightShown |> Maybe.map .seat
+
+
+stageTests : Test
+stageTests =
+    describe "stage and spotlight (phase 2 F0/F1)"
+        [ test "the presentation follows the stage: spotlight, then grid again" <|
+            \_ ->
+                let
+                    spot =
+                        spectator |> namesFrame False [] |> twoBuilds |> at (startAt + 60000) |> present |> stageFrame auto8
+                in
+                Expect.all
+                    [ \_ -> shows True "competition-spotlight" spot
+                    , \_ -> shows True "spotlight-canvas" spot
+                    , \_ -> shows False "presentation-grid" spot
+                    , \_ ->
+                        spot
+                            |> send [ ( "type", Encode.string "stage" ), ( "v", Encode.int 2 ), ( "view", Encode.string "grid" ) ]
+                            |> shows True "presentation-grid"
+                    ]
+                    ()
+        , test "auto-rotation by the server clock: the projector's featured seat changes every interval" <|
+            \_ ->
+                let
+                    spot =
+                        spectator |> namesFrame False [] |> twoBuilds |> at (startAt + 1000) |> present |> stageFrame auto8
+
+                    featured m =
+                        view m
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "competition-spotlight") ]
+                            |> Query.has [ Selector.attribute (Html.Attributes.attribute "data-seat" (String.fromInt (Maybe.withDefault 0 (spotlightOf m)))) ]
+                in
+                Expect.all
+                    [ \_ -> Expect.equal (Just 2) (spotlightOf spot)
+                    , \_ -> Expect.equal (Just 1) (spotlightOf (spot |> at (startAt + 9000)))
+                    , \_ -> Expect.equal (Just 2) (spotlightOf (spot |> at (startAt + 17000)))
+                    , \_ -> featured (spot |> at (startAt + 9000))
+                    , \_ ->
+                        view spot
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "spotlight-label") ]
+                            |> Query.has [ Selector.text "Build 2" ]
+                    ]
+                    ()
+        , test "a pin holds one build and says so" <|
+            \_ ->
+                let
+                    pinned =
+                        spectator
+                            |> twoBuilds
+                            |> at (startAt + 1000)
+                            |> present
+                            |> stageFrame [ ( "seat", Encode.int 1 ), ( "since", Encode.int startAt ), ( "intervalMs", Encode.int 8000 ) ]
+                in
+                Expect.all
+                    [ \_ -> Expect.equal (Just 1) (spotlightOf (pinned |> at (startAt + 30000)))
+                    , \_ ->
+                        view pinned
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "spotlight-mode") ]
+                            |> Query.has [ Selector.attribute (Html.Attributes.attribute "data-pinned" "true") ]
+                    ]
+                    ()
+        , test "the featured build is applied once; a newer model of it waits 10 s" <|
+            \_ ->
+                let
+                    spot =
+                        spectator |> twoBuilds |> at (startAt + 1000) |> present |> stageFrame [ ( "seat", Encode.int 1 ), ( "since", Encode.int startAt ), ( "intervalMs", Encode.int 8000 ) ]
+
+                    shownAt m =
+                        m.competition |> Maybe.andThen .spotlightShown |> Maybe.map (\sh -> ( sh.seat, sh.modelAt, sh.at ))
+
+                    newer =
+                        anonSeat 1 5 [ ( "modelAt", Encode.int (startAt + 5000) ) ]
+                in
+                Expect.all
+                    [ \_ -> Expect.equal (Just ( 1, Just (startAt + 1), startAt + 1000 )) (shownAt spot)
+                    , \_ -> Expect.equal (shownAt spot) (shownAt (spot |> at (startAt + 2000)))
+                    , \_ -> Expect.equal (shownAt spot) (shownAt (spot |> newer |> at (startAt + 6000)))
+                    , \_ -> Expect.equal (Just ( 1, Just (startAt + 5000), startAt + 11000 )) (shownAt (spot |> newer |> at (startAt + 11000)))
+                    ]
+                    ()
+        , test "no spotlight outside presentation, before the start, or before any build" <|
+            \_ ->
+                Expect.all
+                    [ \_ -> shows False "competition-spotlight" (spectator |> twoBuilds |> at (startAt + 1000) |> stageFrame auto8)
+                    , \_ -> shows True "presentation-lobby" (spectator |> twoBuilds |> at (startAt - 1000) |> present |> stageFrame auto8)
+                    , \_ -> shows True "presentation-grid" (spectator |> seat [] |> at (startAt + 1000) |> present |> stageFrame auto8)
+                    ]
+                    ()
+        , test "the spotlight turns, except with reduced motion" <|
+            \_ ->
+                let
+                    spot m =
+                        m |> twoBuilds |> at (startAt + 1000) |> present |> stageFrame auto8
+
+                    camera m =
+                        m.studio.viewport.camera
+
+                    turned m =
+                        Tuple.first (update (SpotlightSpin 16) m)
+
+                    still =
+                        spot { spectator | reducedMotion = True }
+                in
+                Expect.all
+                    [ \_ -> Expect.notEqual (camera (spot spectator)) (camera (turned (spot spectator)))
+                    , \_ -> Expect.equal (camera still) (camera (turned still))
+                    ]
+                    ()
+        , test "only the host gets the presentation remote" <|
+            \_ ->
+                Expect.all
+                    [ \_ -> shows True "stage-remote-toggle" host
+                    , \_ -> shows False "stage-remote-toggle" spectator
+                    , \_ -> shows False "stage-remote" host
+                    , \_ -> shows True "stage-remote" (Tuple.first (update ToggleRemote host))
+                    , \_ -> shows False "stage-remote" (Tuple.first (update ToggleRemote spectator))
+                    ]
+                    ()
+        , test "the remote marks the current view and interval, and the names switch" <|
+            \_ ->
+                host
+                    |> namesFrame False []
+                    |> twoBuilds
+                    |> at (startAt + 1000)
+                    |> stageFrame auto8
+                    |> update ToggleRemote
+                    |> Tuple.first
+                    |> view
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.attribute (attr "stage-remote") ]
+                    |> Expect.all
+                        [ Query.find [ Selector.attribute (attr "stage-view-spotlight") ]
+                            >> Query.has [ Selector.attribute (Html.Attributes.attribute "aria-pressed" "true") ]
+                        , Query.find [ Selector.attribute (attr "spotlight-interval-8000") ]
+                            >> Query.has [ Selector.attribute (Html.Attributes.attribute "aria-pressed" "true") ]
+                        , Query.find [ Selector.attribute (attr "names-toggle") ]
+                            >> Query.has [ Selector.attribute (Html.Attributes.attribute "aria-checked" "false") ]
+                        , Query.find [ Selector.attribute (attr "spotlight-current") ]
+                            >> Query.has [ Selector.text "Build 2" ]
+                        ]
+        ]
+
+
+namesTests : Test
+namesTests =
+    describe "names toggle (phase 2 F2)"
+        [ test "hidden: spectators see neutral labels in the grid, inspector, lobby and spotlight" <|
+            \_ ->
+                let
+                    hidden =
+                        spectator |> namesFrame False [] |> twoBuilds
+
+                    noName m =
+                        view m |> Query.fromHtml |> Query.hasNot [ Selector.text "Veeti" ]
+                in
+                Expect.all
+                    [ \m ->
+                        view (at (startAt + 1000) m)
+                            |> Query.fromHtml
+                            |> Query.findAll [ Selector.attribute (attr "competition-card") ]
+                            |> Query.first
+                            |> Query.has [ Selector.text "Build 5" ]
+                    , \m -> noName (m |> at (startAt - 1000) |> present)
+                    , \m ->
+                        view (m |> at (startAt - 1000) |> present)
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "presentation-lobby") ]
+                            |> Query.has [ Selector.text "Build 5", Selector.text "Build 2" ]
+                    , \m ->
+                        Tuple.first (update (InspectSeat (Just 1)) (at (startAt + 1000) m))
+                            |> view
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "inspector-participant-pill") ]
+                            |> Query.has [ Selector.text "Build 5" ]
+                    ]
+                    hidden
+        , test "turning names off drops the names a spectator holds; on brings them back" <|
+            \_ ->
+                let
+                    named =
+                        spectator |> seat [] |> at (startAt + 1000)
+
+                    off =
+                        named |> namesFrame False []
+
+                    on =
+                        off |> namesFrame True [ ( 3, "Veeti" ) ]
+
+                    cardHas label m =
+                        view m
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "competition-card") ]
+                            |> Query.has [ Selector.text label ]
+                in
+                Expect.all
+                    [ \_ -> cardHas "Veeti #3" named
+                    , \_ -> Expect.equal (Just Nothing) (off.competition |> Maybe.andThen (.seats >> Dict.get 3) |> Maybe.map .name)
+                    , \_ -> cardHas "Build 3" off
+                    , \_ -> cardHas "Veeti #3" on
+                    ]
+                    ()
+        , test "settings with namesShown false hides too (the server sends both)" <|
+            \_ ->
+                spectator
+                    |> seat []
+                    |> send
+                        [ ( "type", Encode.string "settings" )
+                        , ( "now", Encode.int startAt )
+                        , ( "settings"
+                          , Encode.object
+                                [ ( "maxParticipants", Encode.int 2 )
+                                , ( "startAt", Encode.int startAt )
+                                , ( "endAt", Encode.int endAt )
+                                , ( "buildMinutes", Encode.int 15 )
+                                , ( "namesShown", Encode.bool False )
+                                ]
+                          )
+                        ]
+                    |> .competition
+                    |> Maybe.map (\c -> ( c.namesShown, Dict.get 3 c.seats |> Maybe.andThen .name ))
+                    |> Expect.equal (Just ( False, Nothing ))
+        , test "the host keeps the names, with the neutral label beside them, but presents neutrally" <|
+            \_ ->
+                let
+                    hiddenHost =
+                        host |> seat [ ( "anon", Encode.int 7 ), ( "bytes", Encode.list Encode.int [ 1 ] ) ] |> namesFrame False [ ( 3, "Veeti" ) ] |> at (startAt + 1000)
+                in
+                Expect.all
+                    [ \m ->
+                        view m
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "competition-card") ]
+                            |> Query.has [ Selector.text "Veeti #3 (Build 7)" ]
+                    , \m -> view (present m) |> Query.fromHtml |> Query.hasNot [ Selector.text "Veeti" ]
+                    , \m -> view (present m |> stageFrame auto8) |> Query.fromHtml |> Query.hasNot [ Selector.text "Veeti" ]
+                    , \m ->
+                        m.competition
+                            |> Maybe.map (Competition.exportEntries I18n.En >> List.map .label)
+                            |> Expect.equal (Just [ "Build 7" ])
+                    ]
+                    hiddenHost
+        , test "a spectator can't flip the names toggle" <|
+            \_ ->
+                let
+                    m =
+                        spectator |> namesFrame False []
+                in
+                Expect.equal m (Tuple.first (update (SetNamesShown True) m))
+        , test "a participant still sees their own name while names are hidden" <|
+            \_ ->
+                seated
+                    |> namesFrame False []
+                    |> view
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.attribute (attr "competition-own-name") ]
+                    |> Query.has [ Selector.text "Aino" ]
+        ]

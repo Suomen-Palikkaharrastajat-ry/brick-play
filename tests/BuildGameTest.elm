@@ -6,6 +6,7 @@ Competition panel (`ShareModal`).
 -}
 
 import BuildGame exposing (Phase(..))
+import CompetitionStage
 import Expect
 import Html
 import Html.Attributes
@@ -159,6 +160,35 @@ decodeEvent fields =
     Decode.decodeValue BuildGame.eventDecoder (Encode.object fields)
 
 
+stage2 : CompetitionStage.Stage
+stage2 =
+    { v = 3, view = CompetitionStage.SpotlightView, spotlight = { seat = Nothing, since = 1000, intervalMs = 8000 } }
+
+
+stageFields : List ( String, Encode.Value )
+stageFields =
+    [ ( "v", Encode.int 3 )
+    , ( "view", Encode.string "spotlight" )
+    , ( "spotlight", Encode.object [ ( "seat", Encode.null ), ( "since", Encode.int 1000 ), ( "intervalMs", Encode.int 8000 ) ] )
+    ]
+
+
+stageJson : Encode.Value
+stageJson =
+    Encode.object stageFields
+
+
+withNames : Bool -> Encode.Value
+withNames shown =
+    Encode.object
+        [ ( "maxParticipants", Encode.int 8 )
+        , ( "startAt", Encode.int 1766150400000 )
+        , ( "endAt", Encode.int (1766150400000 + 15 * 60000) )
+        , ( "buildMinutes", Encode.int 15 )
+        , ( "namesShown", Encode.bool shown )
+        ]
+
+
 eventTests : Test
 eventTests =
     describe "eventDecoder"
@@ -176,7 +206,7 @@ eventTests =
                     |> Expect.equal
                         (Ok
                             (BuildGame.WelcomeEvent
-                                { roomId = "K7P2X4Q", now = 5, kind = BuildGame.Set, schedule = schedule, seatsTaken = 3, starterBytes = [ 66, 70, 1, 0 ] }
+                                { roomId = "K7P2X4Q", now = 5, kind = BuildGame.Set, schedule = schedule, seatsTaken = 3, starterBytes = [ 66, 70, 1, 0 ], stage = Nothing, namesShown = Nothing }
                             )
                         )
         , test "joined with and without a model" <|
@@ -222,7 +252,7 @@ eventTests =
                 ]
                     |> Expect.equal
                         [ Ok (BuildGame.Resync { bytes = [ 1, 2 ], modelAt = Nothing })
-                        , Ok (BuildGame.SettingsChanged { now = 3, schedule = schedule })
+                        , Ok (BuildGame.SettingsChanged { now = 3, schedule = schedule, namesShown = Nothing })
                         , Ok (BuildGame.SeatRemoved 4)
                         , Ok (BuildGame.CountsEvent { seatsTaken = 3, maxParticipants = 8, online = 2, spectators = 5 })
                         , Ok BuildGame.HostOk
@@ -237,7 +267,7 @@ eventTests =
                     , ( "bricks", Encode.int 3 )
                     ]
                     |> Expect.equal
-                        (Ok (BuildGame.Seat { seat = 1, name = "Aino", online = False, bricks = 3, modelAt = Nothing, bytes = Nothing, thumbAt = Nothing, thumb = Nothing }))
+                        (Ok (BuildGame.Seat { seat = 1, name = Just "Aino", anon = Nothing, online = False, bricks = 3, modelAt = Nothing, bytes = Nothing, thumbAt = Nothing, thumb = Nothing }))
         , test "a full seat" <|
             \_ ->
                 decodeEvent
@@ -252,7 +282,7 @@ eventTests =
                     , ( "thumb", Encode.string "data:image/webp;base64,AA" )
                     ]
                     |> Expect.equal
-                        (Ok (BuildGame.Seat { seat = 1, name = "Aino", online = True, bricks = 3, modelAt = Just 10, bytes = Just [ 9 ], thumbAt = Just 11, thumb = Just "data:image/webp;base64,AA" }))
+                        (Ok (BuildGame.Seat { seat = 1, name = Just "Aino", anon = Nothing, online = True, bricks = 3, modelAt = Just 10, bytes = Just [ 9 ], thumbAt = Just 11, thumb = Just "data:image/webp;base64,AA" }))
         , test "errors, status and the create results" <|
             \_ ->
                 [ decodeEvent [ ( "type", Encode.string "error" ), ( "code", Encode.string "rejected_build" ), ( "reason", Encode.string "kit_exceeded" ), ( "detail", Encode.object [] ) ]
@@ -283,6 +313,59 @@ eventTests =
                         , Ok (BuildGame.SaveState False)
                         , Ok (BuildGame.NamePrompt "Aino")
                         ]
+        , test "stage 2: welcome with a stage and settings.namesShown" <|
+            \_ ->
+                decodeEvent
+                    [ ( "type", Encode.string "welcome" )
+                    , ( "roomId", Encode.string "K7P2X4Q" )
+                    , ( "now", Encode.int 5 )
+                    , ( "kind", Encode.string "free" )
+                    , ( "settings", withNames False )
+                    , ( "stage", stageJson )
+                    ]
+                    |> Result.map
+                        (\event ->
+                            case event of
+                                BuildGame.WelcomeEvent w ->
+                                    Just ( w.stage, w.namesShown )
+
+                                _ ->
+                                    Nothing
+                        )
+                    |> Expect.equal (Ok (Just ( Just stage2, Just False )))
+        , test "stage 2: a stage frame and the names toggle in settings" <|
+            \_ ->
+                [ decodeEvent (( "type", Encode.string "stage" ) :: stageFields)
+                , decodeEvent [ ( "type", Encode.string "settings" ), ( "now", Encode.int 3 ), ( "settings", withNames True ) ]
+                ]
+                    |> Expect.equal
+                        [ Ok (BuildGame.StageEvent { stage = stage2, namesShown = Nothing })
+                        , Ok (BuildGame.SettingsChanged { now = 3, schedule = schedule, namesShown = Just True })
+                        ]
+        , test "stage 2: names frames, shown with the list and hidden without" <|
+            \_ ->
+                [ decodeEvent
+                    [ ( "type", Encode.string "names" )
+                    , ( "shown", Encode.bool True )
+                    , ( "names", Encode.list identity [ Encode.object [ ( "seat", Encode.int 2 ), ( "name", Encode.string "Aino" ) ] ] )
+                    ]
+                , decodeEvent [ ( "type", Encode.string "names" ), ( "shown", Encode.bool False ), ( "names", Encode.list identity [] ) ]
+                ]
+                    |> Expect.equal
+                        [ Ok (BuildGame.NamesEvent { shown = Just True, names = [ { seat = 2, name = "Aino" } ] })
+                        , Ok (BuildGame.NamesEvent { shown = Just False, names = [] })
+                        ]
+        , test "stage 2: a seat without a name carries its display number" <|
+            \_ ->
+                decodeEvent
+                    [ ( "type", Encode.string "seat" )
+                    , ( "seat", Encode.int 1 )
+                    , ( "anon", Encode.int 7 )
+                    , ( "online", Encode.bool True )
+                    , ( "bricks", Encode.int 3 )
+                    ]
+                    |> Expect.equal
+                        (Ok (BuildGame.Seat { seat = 1, name = Nothing, anon = Just 7, online = True, bricks = 3, modelAt = Nothing, bytes = Nothing, thumbAt = Nothing, thumb = Nothing }))
         , test "an unknown type is tolerated" <|
             \_ ->
                 decodeEvent [ ( "type", Encode.string "something_new" ), ( "x", Encode.int 1 ) ]
@@ -556,6 +639,7 @@ shareModalTests =
                         Expect.equal (Just (Link.partialSetPayload setBuild.document setBuild.inventory))
                             (createField "starter" (Decode.list Decode.int) setBuild m)
                     , \m -> Expect.equal Nothing (createField "totp" Decode.string setBuild m)
+                    , \m -> Expect.equal (Just False) (createField "settings" (Decode.field "namesShown" Decode.bool) setBuild m)
                     ]
                     sm
         , test "a parts-set starting point sends the parts set payload" <|

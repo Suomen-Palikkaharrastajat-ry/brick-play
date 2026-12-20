@@ -616,6 +616,9 @@ createCommand build model =
                             [ ( "maxParticipants", Encode.int settings.maxParticipants )
                             , ( "startAt", Encode.int settings.startAt )
                             , ( "buildMinutes", Encode.int settings.buildMinutes )
+
+                            -- Names start hidden; the host shows them from the remote.
+                            , ( "namesShown", Encode.bool False )
                             ]
                        )
                      , ( "starter", Encode.list Encode.int (gameStarterPayload build model) )

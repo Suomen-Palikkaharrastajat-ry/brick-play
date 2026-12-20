@@ -5,6 +5,7 @@ module Competition exposing
     , participantUrl
     , extendMinutes, Extend(..), extendState, extendedBy
     , canExport, ExportEntry, exportEntries
+    , applyNames, seatLabel, gridLabel, featured, isHost
     )
 
 {-| The client state of one competition ("Kisa", see `BuildGame` and
@@ -17,11 +18,14 @@ schedule and clock offset, the participant's seat, and the seats spectators see.
 @docs participantUrl
 @docs extendMinutes, Extend, extendState, extendedBy
 @docs canExport, ExportEntry, exportEntries
+@docs applyNames, seatLabel, gridLabel, featured, isHost
 
 -}
 
 import BuildGame
+import CompetitionStage exposing (Stage)
 import Dict exposing (Dict)
+import I18n exposing (Language)
 
 
 {-| A participant builds; a spectator watches the grid; a host is a spectator
@@ -49,10 +53,13 @@ type Status
 
 
 {-| A participant as spectators see it. `bytes` is the last accepted build.
+`name` is `Nothing` while the host hides names from this browser; `anon` is the
+display number of the neutral label.
 -}
 type alias SeatView =
     { seat : Int
-    , name : String
+    , name : Maybe String
+    , anon : Maybe Int
     , online : Bool
     , bricks : Int
     , bytes : List Int
@@ -82,6 +89,11 @@ type alias Competition =
     , sawBuilding : Bool
     , finalSent : Bool
     , saved : Bool
+    , stage : Stage
+    , namesShown : Bool
+    , spotlightShown : Maybe { seat : Int, modelAt : Maybe Int, at : Int }
+    , spotlightFit : Bool
+    , remoteOpen : Bool
     }
 
 
@@ -107,6 +119,11 @@ init room role nameDraft =
     , sawBuilding = False
     , finalSent = False
     , saved = True
+    , stage = CompetitionStage.initial
+    , namesShown = False
+    , spotlightShown = Nothing
+    , spotlightFit = False
+    , remoteOpen = False
     }
 
 
@@ -144,8 +161,9 @@ participantLocked localNow competition =
             False
 
 
-{-| Merge a (possibly partial) seat message: name, online and bricks always
-change; the build and the thumbnail only when the message carries them.
+{-| Merge a (possibly partial) seat message: online and bricks always change;
+the name, the display number, the build and the thumbnail only when the message
+carries them (a hidden name never arrives, see `applyNames`).
 -}
 mergeSeat : BuildGame.SeatUpdate -> Dict Int SeatView -> Dict Int SeatView
 mergeSeat update seats =
@@ -154,7 +172,8 @@ mergeSeat update seats =
             Dict.get update.seat seats
                 |> Maybe.withDefault
                     { seat = update.seat
-                    , name = update.name
+                    , name = Nothing
+                    , anon = Nothing
                     , online = update.online
                     , bricks = update.bricks
                     , bytes = []
@@ -164,7 +183,20 @@ mergeSeat update seats =
 
         merged =
             { previous
-                | name = update.name
+                | name =
+                    case update.name of
+                        Just _ ->
+                            update.name
+
+                        Nothing ->
+                            previous.name
+                , anon =
+                    case update.anon of
+                        Just _ ->
+                            update.anon
+
+                        Nothing ->
+                            previous.anon
                 , online = update.online
                 , bricks = update.bricks
                 , bytes = Maybe.withDefault previous.bytes update.bytes
@@ -294,7 +326,7 @@ canExport localNow competition =
                 Participant ->
                     False
     in
-    allowed && not (List.isEmpty (exportEntries competition))
+    allowed && List.any (\s -> not (List.isEmpty s.bytes)) (sortedSeats competition)
 
 
 {-| One seat's final build for the export, labelled as this browser sees it.
@@ -308,18 +340,101 @@ type alias ExportEntry =
     }
 
 
-{-| The seats with a build, in seat order.
+{-| The seats with a build, in seat order, labelled as the names toggle says
+(the neutral label while names are hidden, also on the host's device).
 -}
-exportEntries : Competition -> List ExportEntry
-exportEntries competition =
+exportEntries : Language -> Competition -> List ExportEntry
+exportEntries lang competition =
     sortedSeats competition
         |> List.filter (\s -> not (List.isEmpty s.bytes))
         |> List.map
             (\s ->
                 { seat = s.seat
-                , label = s.name
+                , label = seatLabel lang competition s
                 , bricks = s.bricks
                 , bytes = s.bytes
                 , thumbnail = s.thumbnail
                 }
             )
+
+
+
+-- ── Names toggle and stage (phase 2 F0–F2) ────────────────────────────────────
+
+
+{-| The host of this competition (the server accepted the host key).
+-}
+isHost : Competition -> Bool
+isHost competition =
+    competition.role == Host
+
+
+{-| Apply the names toggle (when the message says it) and any names the server
+released. Hiding the names drops every name a non-host holds, so nothing stale
+stays on a projected screen; the host keeps them. A participant's own name
+(`name`) is never touched.
+-}
+applyNames : Maybe Bool -> List { seat : Int, name : String } -> Competition -> Competition
+applyNames shown names competition =
+    let
+        nowShown =
+            Maybe.withDefault competition.namesShown shown
+
+        cleared =
+            if not nowShown && competition.role /= Host then
+                Dict.map (\_ s -> { s | name = Nothing }) competition.seats
+
+            else
+                competition.seats
+
+        named =
+            List.foldl
+                (\n acc -> Dict.update n.seat (Maybe.map (\s -> { s | name = Just n.name })) acc)
+                cleared
+                names
+    in
+    { competition | namesShown = nowShown, seats = named }
+
+
+{-| A seat's label wherever more than the host may see it: presentation (also
+on the host's own device), the inspector, export, and every non-host screen.
+-}
+seatLabel : Language -> Competition -> SeatView -> String
+seatLabel lang competition seat =
+    CompetitionStage.publicLabel lang competition.namesShown seat
+
+
+{-| A card's title in the (non-presentation) grid: the host sees every name,
+with the neutral label while names are hidden from others ("Aino #3
+(Rakennelma 7)"); everyone else sees what `seatLabel` shows, with the seat
+number after a name.
+-}
+gridLabel : Language -> Competition -> SeatView -> String
+gridLabel lang competition seat =
+    let
+        numbered name =
+            name ++ " #" ++ String.fromInt seat.seat
+    in
+    case ( competition.role == Host && not competition.presentation, seat.name ) of
+        ( True, Just name ) ->
+            if competition.namesShown then
+                numbered name
+
+            else
+                numbered name ++ " (" ++ CompetitionStage.anonLabel lang seat ++ ")"
+
+        _ ->
+            case ( competition.namesShown, seat.name ) of
+                ( True, Just name ) ->
+                    numbered name
+
+                _ ->
+                    CompetitionStage.anonLabel lang seat
+
+
+{-| The seat the spotlight features at a local time (pinned, or the
+auto-rotation by the server's clock).
+-}
+featured : Int -> Competition -> Maybe Int
+featured localNow competition =
+    CompetitionStage.featuredSeat (serverNow localNow competition) competition.stage (sortedSeats competition)

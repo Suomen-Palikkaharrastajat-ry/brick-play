@@ -35,6 +35,7 @@ freeFlags =
     , testApiEnabled = False
     , baseUrl = Nothing
     , playerName = Nothing
+    , reducedMotion = False
     , competition = Nothing
     }
 

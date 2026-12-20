@@ -69,6 +69,7 @@ flagsFor hash =
     , testApiEnabled = False
     , baseUrl = Nothing
     , playerName = Nothing
+    , reducedMotion = False
     , competition = Nothing
     }
 
@@ -88,6 +89,7 @@ flagsForBytes bytes =
     , testApiEnabled = False
     , baseUrl = Nothing
     , playerName = Nothing
+    , reducedMotion = False
     , competition = Nothing
     }
 
