@@ -682,6 +682,68 @@ test('settings after extend and the limit_reached error reach Elm verbatim', () 
   assert.equal(events.at(-1).code, 'limit_reached')
 })
 
+test('host stageSet sends stage_set with only valid fields; bad or empty patches are not sent', () => {
+  const { ws, client } = setup({ role: 'spectator', hostKey: 'H'.repeat(32) })
+  ws().open()
+  ws().receive(welcome())
+  ws().sent.length = 0
+  assert.equal(client.stageSet({ view: 'spotlight' }), true)
+  assert.equal(client.stageSet({ spotlightSeat: 3 }), true)
+  assert.equal(client.stageSet({ spotlightSeat: null, intervalMs: 8000 }), true)
+  assert.equal(client.stageSet({ view: 'grid', spotlightSeat: 2, intervalMs: 30000 }), true)
+  for (const bad of [
+    {},
+    null,
+    { view: 'vote' },
+    { view: 'reveal' },
+    { spotlightSeat: 0 },
+    { spotlightSeat: 1.5 },
+    { spotlightSeat: '1' },
+    { intervalMs: 10000 },
+    { intervalMs: '8000' },
+    { view: 'spotlight', intervalMs: 1 },
+  ]) {
+    assert.equal(client.stageSet(bad), false, JSON.stringify(bad))
+  }
+  assert.deepEqual(ws().json(), [
+    { type: 'stage_set', view: 'spotlight' },
+    { type: 'stage_set', spotlightSeat: 3 },
+    { type: 'stage_set', spotlightSeat: null, intervalMs: 8000 },
+    { type: 'stage_set', view: 'grid', spotlightSeat: 2, intervalMs: 30000 },
+  ])
+})
+
+test('host setNamesShown sends names_set with a boolean', () => {
+  const { ws, client } = setup({ role: 'spectator', hostKey: 'H'.repeat(32) })
+  ws().open()
+  ws().receive(welcome())
+  ws().sent.length = 0
+  assert.equal(client.setNamesShown(true), true)
+  client.setNamesShown(false)
+  client.setNamesShown(0)
+  assert.deepEqual(ws().json(), [
+    { type: 'names_set', shown: true },
+    { type: 'names_set', shown: false },
+    { type: 'names_set', shown: false },
+  ])
+})
+
+test('stage, names and anonymous seat frames reach Elm verbatim', () => {
+  const { ws, events } = setup({ role: 'spectator' })
+  ws().open()
+  const stage = { v: 2, view: 'spotlight', spotlight: { seat: null, since: 1_000_000, intervalMs: 8000 } }
+  ws().receive({ ...welcome(), stage })
+  assert.deepEqual(events.at(-1).stage, stage)
+  ws().receive({ type: 'stage', ...stage, v: 3 })
+  assert.deepEqual(events.at(-1), { type: 'stage', ...stage, v: 3 })
+  ws().receive({ type: 'names', shown: false, names: [] })
+  assert.deepEqual(events.at(-1), { type: 'names', shown: false, names: [] })
+  ws().receive({ type: 'seat', seat: 1, anon: 7, online: true, bricks: 2, model: 'AQI=' })
+  assert.equal(events.at(-1).anon, 7)
+  assert.equal('name' in events.at(-1), false)
+  assert.deepEqual(events.at(-1).bytes, [1, 2])
+})
+
 test('spectator without a key only spectates; seats arrive with bytes', () => {
   const { ws, events, client } = setup({ role: 'spectator' })
   ws().open()
@@ -721,7 +783,7 @@ test('createCompetition retries 409 with a fresh id and stores the host key', as
   assert.equal(storage.getItem(hostKeyKey(result.roomId)), calls[1].body.hostKey)
   assert.match(calls[1].body.hostKey, /^[A-Za-z0-9_-]{32}$/)
   assert.equal(calls[1].body.starter, 'QkYBAA==')
-  assert.deepEqual(calls[1].body.settings, { maxParticipants: 20, startAt: 1000, buildMinutes: 15 })
+  assert.deepEqual(calls[1].body.settings, { maxParticipants: 20, startAt: 1000, buildMinutes: 15, namesShown: false })
   assert.equal(calls[1].body.totp, undefined)
 })
 

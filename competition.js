@@ -31,6 +31,10 @@ export const NOT_STARTED_MAX_RETRY_MS = 60000
 export const MAX_THUMB_CHARS = 60000
 export const MAX_MODEL_CHARS = 40000
 export const EXTEND_MAX_MINUTES = 10
+// Phase 2 stage: the views the host can put on the projector, and the
+// spotlight's auto-rotation intervals (competition-phase2.md §2.2, E2).
+export const STAGE_VIEWS = ['grid', 'spotlight']
+export const SPOTLIGHT_INTERVALS = [8000, 15000, 30000]
 
 const ROOM_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
 const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
@@ -592,6 +596,37 @@ export class CompetitionClient {
   }
 
   /**
+   * Host: change the presentation stage (`stage_set`, phase 2 F0/F1). `patch`
+   * may hold `view` ('grid' | 'spotlight'), `spotlightSeat` (a seat number to
+   * pin, or null for auto-rotation) and `intervalMs` (8000 | 15000 | 30000).
+   * A bad or empty patch is not sent.
+   */
+  stageSet(patch) {
+    if (!patch || typeof patch !== 'object') return false
+    const msg = { type: 'stage_set' }
+    if (patch.view !== undefined) {
+      if (!STAGE_VIEWS.includes(patch.view)) return false
+      msg.view = patch.view
+    }
+    if (patch.spotlightSeat !== undefined) {
+      const seat = patch.spotlightSeat
+      if (seat !== null && !(Number.isInteger(seat) && seat >= 1)) return false
+      msg.spotlightSeat = seat
+    }
+    if (patch.intervalMs !== undefined) {
+      if (!SPOTLIGHT_INTERVALS.includes(patch.intervalMs)) return false
+      msg.intervalMs = patch.intervalMs
+    }
+    if (Object.keys(msg).length === 1) return false
+    return this.send(msg)
+  }
+
+  /** Host: show or hide the participants' names to everyone else (phase 2 F2). */
+  setNamesShown(shown) {
+    return this.send({ type: 'names_set', shown: Boolean(shown) })
+  }
+
+  /**
    * A participant's board changed. Sends at most one model per 3 s: the first
    * change at once, then the newest one when the interval is over. `final`
    * (time is up) goes out at once, with a thumbnail.
@@ -700,6 +735,10 @@ export async function createCompetition(signalingUrl, { settings, starterBytes, 
         maxParticipants: settings.maxParticipants,
         startAt: Math.max(Number(settings.startAt) || 0, now()),
         buildMinutes: settings.buildMinutes,
+        // Names start hidden from everyone but the host (phase 2 F2); the
+        // host shows them with `names_set`. The server defaults to shown for
+        // stage-1 clients, so this is always sent.
+        namesShown: settings.namesShown === true,
       },
       starter,
     }

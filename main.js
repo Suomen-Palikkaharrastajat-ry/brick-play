@@ -179,6 +179,7 @@ const runtime = initBricksRuntime({
     testApiEnabled,
     baseUrl: window.location.origin + window.location.pathname,
     playerName: readStored(PLAYER_NAME_KEY),
+    reducedMotion: Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches),
     competition: competitionRoomId ? { roomId: competitionRoomId, role: competitionRole } : null,
   },
   initialHash,
@@ -530,6 +531,12 @@ runtime.app?.ports?.competitionCommand?.subscribe((command) => {
       break
     case 'extend':
       competition?.extend(command.minutes)
+      break
+    case 'stageSet':
+      competition?.stageSet(command.patch)
+      break
+    case 'setNamesShown':
+      competition?.setNamesShown(command.shown)
       break
     case 'downloadText':
       downloadBlob(new Blob([String(command.text ?? '')], { type: command.mime || 'text/plain' }), command.filename || 'download.txt')
