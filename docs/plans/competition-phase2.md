@@ -305,3 +305,23 @@ Voter / participant ballot (phone):
 - **+5 min: only while building.**
 - **Export:** host any time; spectators after the end.
 - **Order: staged.** Stage 1 = F5 (+5 min) + F4 (export). Stage 2 = F0 Stage + F1 Spotlight + F2 names toggle/reveal. Each stage is reviewed (code review + e2e) before the next starts.
+
+## Stage 1 client notes (brick-play, 2026-12-20)
+No protocol deviation: the client sends `{type: "extend", minutes: 5}` (host only) and handles `settings`,
+`limit_reached` and `invalid_state` as in §2.2. Client-side choices:
+- **+5 min** is in the host's grid header and in the host's own presentation header, only while Building; disabled
+  (with a hint) when `buildMinutes + 5 > 120`. The toast "Lisäaikaa N minuuttia!" / "N more minutes!" fires on a
+  `settings` frame with the same `startAt`, more `buildMinutes`, a later `endAt` and still building (so `start_now` is not
+  mistaken for an extension). `invalid_state` toasts "Aika ehti loppua" only when the local phase is already Finished.
+- **Export** buttons ("Lataa kaikki (.mpd)", "Lataa kuvakooste (.png)") are in the grid header: host any time,
+  spectators after the end, only when some seat has a build. Labels are the names as currently shown (stage 2 adds the
+  names toggle). `competitionCommand` gained `extend {minutes}`, `downloadText {filename, text, mime}` and
+  `contactSheet {filename, title, subtitle, locale, entries: [{label, detail, thumb}]}`; JS adds the date and the host
+  name as footer.
+- `CompetitionExport.fileLabel` also folds other common accented letters (é, ü, š, ž, …) to ASCII, not only ä/ö/å.
+- The contact sheet is a white 1600 px sheet, up to 6 columns (≤ 640 px cards, centred), thumbnails letterboxed
+  (never cropped), a placeholder with the seat/brick line when a thumbnail is missing.
+- e2e (`e2e/competition-e2e.py`, notes `c30b6af`): **32/32**. New checks: extend button only for the host; `settings`
+  with `buildMinutes` 8; participant and host timers +5:00; the toast; no spectator export while building (host has it);
+  spectator `.mpd` after the end (main + one `0 FILE` per build, every build referenced); the contact sheet is a PNG.
+  Screenshots `15-host-extend.png`, `16-contact-sheet.png` (stage 2 keeps 11–14 as planned).

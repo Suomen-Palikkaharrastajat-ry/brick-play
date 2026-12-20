@@ -27,7 +27,7 @@ INIT = """
 with sync_playwright() as p:
     b = p.chromium.launch(headless=True, args=["--no-sandbox","--disable-dev-shm-usage","--use-gl=swiftshader","--enable-unsafe-swiftshader","--ignore-gpu-blocklist"])
     def ctx(name):
-        c = b.new_context(viewport={"width":1280,"height":800}, locale="fi-FI")
+        c = b.new_context(viewport={"width":1280,"height":800}, locale="fi-FI", accept_downloads=True)
         c.add_init_script(INIT)
         pg = c.new_page()
         pg.on("pageerror", lambda e: L(f"[{name}] pageerror", e))
@@ -103,6 +103,20 @@ with sync_playwright() as p:
     check("model before start -> not_started with seq", any(m.get("seq") == 9999 and m.get("frame") == "model" and m.get("retryInMs", 0) > 0 for m in ns), ns)
     host.click('[data-testid="start-now"]'); host.wait_for_timeout(2500)
     check("start_now -> end-now button", host.locator('[data-testid="end-now"]').count() == 1)
+    # ---- phase 2 F5: host +5 min while building
+    def secs(pg, sel):
+        m = re.search(r"(?:(\d+):)?(\d+):(\d\d)", pg.inner_text(sel)) if pg.locator(sel).count() else None
+        return (int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + int(m.group(3))) if m else None
+    check("extend button only for the host", host.locator('[data-testid="extend-time"]').count() == 1 and p1.locator('[data-testid="extend-time"]').count() == 0)
+    before_p1, before_host = secs(p1, '[data-testid="game-timer"]'), secs(host, '[data-testid="competition-phase"]')
+    host.click('[data-testid="extend-time"]'); host.wait_for_timeout(2000)
+    after_p1, after_host = secs(p1, '[data-testid="game-timer"]'), secs(host, '[data-testid="competition-phase"]')
+    ext = [json.loads(f) for f in p1.evaluate("window.__frames") if '"type":"settings"' in f]
+    check("extend -> settings with buildMinutes 8", any(m.get("settings", {}).get("buildMinutes") == 8 for m in ext), ext[-1:] if ext else ext)
+    check("participant timer +5:00 (±3 s)", before_p1 is not None and after_p1 is not None and abs(after_p1 - before_p1 - 300 + 2) <= 3, (before_p1, after_p1))
+    check("host timer +5:00 (±3 s)", before_host is not None and after_host is not None and abs(after_host - before_host - 300 + 2) <= 3, (before_host, after_host))
+    check("+5 min toast for the participant", p1.locator("text=Lisäaikaa 5 minuuttia").count() > 0)
+    host.screenshot(path=OUT+"15-host-extend.png")
     # place parts
     for pg in (p1, p2):
         btns = pg.locator('[aria-label^="Lisää"], [aria-label^="Add "]')
@@ -134,6 +148,7 @@ with sync_playwright() as p:
     thumbs = spec.eval_on_selector_all('[data-testid="competition-card"] img', "is=>is.map(i=>i.src.slice(0,30))")
     check("spectator has thumbnails", sum(1 for t in thumbs if t.startswith("data:image/")) >= 1, thumbs)
     spec.screenshot(path=OUT+"05-spectator-grid-building.png")
+    check("spectator has no export while building; the host has", spec.locator('[data-testid="export-mpd"]').count() == 0 and host.locator('[data-testid="export-mpd"]').count() == 1)
 
     # ---- devtools over-kit model
     over = pl["set-one-too-many"]["b64"]
@@ -182,6 +197,22 @@ with sync_playwright() as p:
     L("spectator before/after reload", sp_bricks, after)
     check("spectator after reload still sees builds", len(after) >= 1 and sum(1 for t in spec.eval_on_selector_all('[data-testid="competition-card"] img', "is=>is.map(i=>i.src.slice(0,11))") if t=="data:image/")>=1)
     spec.screenshot(path=OUT+"09-spectator-after-end-reload.png")
+    # ---- phase 2 F4: export after the end (spectator)
+    seats_with_build = spec.locator('[data-testid="competition-card"]').count()
+    with spec.expect_download() as dl:
+        spec.click('[data-testid="export-mpd"]')
+    mpd = open(dl.value.path(), encoding="utf-8").read()
+    files = [l for l in mpd.splitlines() if l.startswith("0 FILE ")]
+    L("mpd", dl.value.suggested_filename, files)
+    builds = len(files) - 1
+    check("export .mpd: main + one 0 FILE per build", dl.value.suggested_filename == f"kisa-{room}.mpd" and 1 <= builds <= seats_with_build and files[0] == f"0 FILE kisa-{room.lower()}.ldr", (len(files), seats_with_build))
+    refs = [l for l in mpd.split("\n0 FILE ")[0].splitlines() if l.startswith("1 ")]
+    check("export .mpd: the main model references every build", len(refs) == builds and all(r.split()[-1] in [f.split()[-1] for f in files[1:]] for r in refs), refs)
+    with spec.expect_download() as dl:
+        spec.click('[data-testid="export-contact-sheet"]')
+    png = open(dl.value.path(), "rb").read()
+    check("export contact sheet: a PNG", dl.value.suggested_filename == f"kisa-{room}.png" and png[:8] == b"\x89PNG\r\n\x1a\n" and len(png) > 5000, (dl.value.suggested_filename, len(png)))
+    open(OUT + "16-contact-sheet.png", "wb").write(png)
     spec.click('[data-testid="presentation-toggle"]'); spec.wait_for_timeout(1500)
     spec.screenshot(path=OUT+"10-presentation.png")
     head = spec.inner_text('[data-testid="competition-presentation"] header')
