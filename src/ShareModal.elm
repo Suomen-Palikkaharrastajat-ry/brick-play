@@ -2279,7 +2279,7 @@ viewGameSettings lang config build model =
             (Html.input
                 (Attr.type_ "number"
                     :: Attr.min "1"
-                    :: Attr.max "240"
+                    :: Attr.max (String.fromInt BuildGame.maxBuildMinutes)
                     :: Attr.step "1"
                     :: Attr.attribute "inputmode" "numeric"
                     :: Attr.value (String.fromInt model.gameBuildMinutes)

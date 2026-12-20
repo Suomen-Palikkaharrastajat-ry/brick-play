@@ -199,10 +199,19 @@ Canonical file `brick-play/tests/fixtures/competition-payloads.json`, byte-ident
   "payloads": [ { "name": "set-base", "b64": "...", "raw": false, "decoded": { "mode": "puzzle", "kit": [...], "glued": [...], "looseCounts": {"3001.dat:4": 1}, "submodels": [], "bricks": 5 } } ],
   "cases": [ { "name": "set-exceeds-kit", "kind": "set", "starter": "set-base", "build": "set-one-too-many", "expect": "kit_exceeded" } ] }
 ```
-Required payloads are delivered: 32 payloads and 36 cases, all of which pass in Elm, in the JS reference and in TS. **(rev. 2) To add:**
-- A non-ASCII submodel name payload (e.g. `"Talo ä.ldr"`) with a glued reference. Decode, `bricks` and the own-starter case must agree. The JS reference decodes names with `String.fromCharCode` (Latin-1), so it fails this vector today.
-- A grouped-loose PartialSet board and its prepared starter (§6.3), showing that the prepared starter has no loose reference.
-- An optional `starters` list `[{name, payload, expect: "ok"|"bad_starter"}]` for the create-time rules (empty kit, 0 count, glued yaw, self-invalid). This is needed once CR-7 is fixed.
+Required payloads are delivered: 36 payloads, 40 cases and 13 starter verdicts, all checked in Elm, in the JS
+reference and in TS. The rev. 2 additions are delivered:
+- `submodel-non-ascii`: a glued reference to `"Talo ä.ldr"` (UTF-8 on the wire; Elm lower-cases the reference
+  part to `"talo ä.ldr"`, the submodel name keeps its case); case `submodel-non-ascii-accepts-own-starter`.
+- `set-grouped-partial-board` (a PartialSet whose loose parts were grouped: a loose submodel reference) and
+  `set-grouped-partial-starter` (the same board after `ShareModal.gameStarterDocument`, no submodel left), with
+  cases showing the board rejects itself (`submodels_changed`) and the prepared starter accepts itself and
+  `set-within-kit`.
+- `set-empty-kit` (Puzzle with `Just []`) and the raw `set-zero-count` (set-base with its last kit count 0).
+- Top-level **`starters`** list: `[{ "name", "payload", "expect": "ok" | "bad_starter" }]`, the create-time
+  verdict (§3.1) for a payload used as a starter. `bad_starter`: malformed, a puzzle without a kit block, an
+  empty kit or any 0 count, a glued yaw placement, or a starter that fails its own §4.2 validation. 13 entries;
+  the generated Elm module ignores this key.
 
 Test harnesses:
 - **Elm** (`tests/CompetitionPayloadTest.elm`): re-builds every non-raw payload, asserts exact bytes and decoded summaries. `scripts/gen-competition-fixtures.mjs` → `tests/CompetitionFixtures.elm`; `make check-fixtures` (in `make check`) fails if it is stale.

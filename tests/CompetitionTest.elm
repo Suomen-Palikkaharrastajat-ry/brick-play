@@ -257,6 +257,42 @@ participantTests =
                     |> Query.fromHtml
                     |> Query.find [ Selector.attribute (attr "game-overlay-title") ]
                     |> Query.has [ Selector.text "Open in another window" ]
+        , test "the first join of a competition asks for the name, prefilled" <|
+            \_ ->
+                participant
+                    |> welcome setStarter
+                    |> send [ ( "type", Encode.string "namePrompt" ), ( "name", Encode.string "Veeti" ) ]
+                    |> view
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.attribute (attr "name-input") ]
+                    |> Query.has [ Selector.attribute (Html.Attributes.value "Veeti") ]
+        , test "time's up says saved only when the last build was accepted" <|
+            \_ ->
+                let
+                    overlayText m =
+                        view (at endAt m)
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "game-overlay") ]
+
+                    unsaved =
+                        send [ ( "type", Encode.string "saveState" ), ( "saved", Encode.bool False ) ] seated
+
+                    saved =
+                        send [ ( "type", Encode.string "accepted" ), ( "modelAt", Encode.int 1 ), ( "bricks", Encode.int 1 ), ( "saved", Encode.bool True ) ] unsaved
+                in
+                Expect.all
+                    [ \_ -> overlayText saved |> Query.has [ Selector.text "Your build is saved." ]
+                    , \_ -> overlayText unsaved |> Query.has [ Selector.text "Your latest changes may not have been saved." ]
+                    ]
+                    ()
+        , test "the timer pill shows whether the build is saved" <|
+            \_ ->
+                seated
+                    |> send [ ( "type", Encode.string "saveState" ), ( "saved", Encode.bool False ) ]
+                    |> view
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.attribute (attr "save-state") ]
+                    |> Query.has [ Selector.text "Saving…" ]
         , test "name_required shows the name prompt" <|
             \_ ->
                 participant
@@ -329,10 +365,11 @@ setEditingTests =
             \_ -> Expect.equal 1 (List.length (after Group built).studio.document.submodels)
         , test "recolouring the selection is blocked" <|
             \_ -> Expect.equal (colours built) (colours (after (SetPaintColour 4) built))
-        , test "in a free competition recolouring works" <|
+        , test "in a free competition recolouring and duplicating work" <|
             \_ ->
                 Expect.all
                     [ \m -> Expect.equal [ 1 ] (colours (after (SetPaintColour 1) m))
+                    , \m -> Expect.equal (placementCount m + 1) (placementCount (after Duplicate m))
                     ]
                     freeBuilt
         , test "the safety net refuses boards the server would reject" <|

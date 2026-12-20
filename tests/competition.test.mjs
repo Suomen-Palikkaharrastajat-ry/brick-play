@@ -128,7 +128,9 @@ const welcome = (extra = {}) => ({
   ...extra,
 })
 
-function setup({ role = 'participant', storage = fakeStorage(), hostKey, thumb = 'data:image/webp;base64,AAAA' } = {}) {
+const knownDevice = () => fakeStorage({ [tokenKey('K7P2X4Q')]: 'S'.repeat(32) })
+
+function setup({ role = 'participant', storage = knownDevice(), hostKey, thumb = 'data:image/webp;base64,AAAA' } = {}) {
   const clock = fakeClock()
   const { FakeWebSocket, sockets } = fakeSockets()
   const events = []
@@ -205,18 +207,38 @@ test('participant joins on welcome with its stored token and name', () => {
   assert.equal(w.starter, undefined)
 })
 
-test('the token is created once and reused across reconnects', () => {
-  const { ws, clock, storage, sockets } = setup()
+test('first join of a competition asks for the name, prefilled; the token is then reused without asking', () => {
+  const storage = fakeStorage({ [PLAYER_NAME_KEY]: 'Aino' })
+  const { ws, client, clock, events } = setup({ storage })
   ws().open()
   ws().receive(welcome())
+  assert.deepEqual(ws().json(), [])
+  assert.deepEqual(events.at(-1), { type: 'namePrompt', name: 'Aino' })
+  client.setName('Aino K')
   const token = ws().json()[0].token
+  assert.deepEqual(ws().json(), [{ type: 'join', token, name: 'Aino K' }])
   assert.equal(storage.getItem(tokenKey('K7P2X4Q')), token)
   ws().serverClose(1006)
   clock.advance(1000)
-  assert.equal(sockets.length, 2)
   ws().open()
   ws().receive(welcome())
-  assert.equal(ws().json()[0].token, token)
+  assert.deepEqual(ws().json(), [{ type: 'join', token, name: 'Aino K' }])
+})
+
+test('a device that already has a seat token for the room joins without asking', () => {
+  const { ws, events } = setup()
+  ws().open()
+  ws().receive(welcome())
+  assert.deepEqual(ws().types(), ['join'])
+  assert.equal(events.some((e) => e.type === 'namePrompt'), false)
+})
+
+test('after the end a new device does not get the name prompt', () => {
+  const { ws, events } = setup({ storage: fakeStorage() })
+  ws().open()
+  ws().receive(welcome({ now: 9_000_001 }))
+  assert.deepEqual(ws().types(), ['join'])
+  assert.equal(events.some((e) => e.type === 'namePrompt'), false)
 })
 
 test('name_required waits for setName, then stores the name and re-joins', () => {
@@ -403,27 +425,62 @@ test('nothing is sent after ended', () => {
   assert.deepEqual(ws().types(), [])
 })
 
-test('thumbnails follow model changes, at most every 15 s', () => {
+const accepted = (ws) => ws().receive({ type: 'accepted', modelAt: 1, bricks: 3 })
+
+test('thumbnails follow accepted models, at most every 15 s', () => {
   const { ws, client, clock } = seated()
   client.pushModel([1])
-  clock.advance(1500)
+  clock.advance(5000)
+  assert.deepEqual(ws().types(), ['model'])
+  accepted(ws)
+  clock.advance(0)
   assert.deepEqual(ws().types(), ['model', 'thumb'])
   // camera moves send nothing: no push, no thumbnail
   clock.advance(30000)
-  assert.deepEqual(ws().types(), ['model', 'thumb'])
   client.pushModel([2])
-  clock.advance(1000)
-  assert.deepEqual(ws().types(), ['model', 'thumb', 'model'])
-  clock.advance(500)
+  accepted(ws)
+  clock.advance(0)
   assert.deepEqual(ws().types(), ['model', 'thumb', 'model', 'thumb'])
-  // the next change waits for the 3 s model interval and the 15 s thumbnail interval
   client.pushModel([3])
-  clock.advance(1500)
+  clock.advance(3000)
+  accepted(ws)
+  clock.advance(11999)
   assert.deepEqual(ws().types(), ['model', 'thumb', 'model', 'thumb', 'model'])
-  clock.advance(13000)
-  assert.deepEqual(ws().types(), ['model', 'thumb', 'model', 'thumb', 'model'])
-  clock.advance(500)
+  clock.advance(1)
   assert.equal(ws().types().filter((t) => t === 'thumb').length, 3)
+})
+
+test('a rejected model never gets a thumbnail', () => {
+  const { ws, client, clock } = seated()
+  client.pushModel([1])
+  ws().receive({ type: 'error', code: 'rejected_build', reason: 'kit_exceeded' })
+  clock.advance(60000)
+  assert.deepEqual(ws().types(), ['model'])
+})
+
+test('saved state: unsaved on a change, saved when every sent model is accepted', () => {
+  const { ws, client, clock, events } = seated()
+  const states = () => events.filter((e) => e.type === 'saveState' || e.type === 'accepted').map((e) => e.saved)
+  client.pushModel([1])
+  client.pushModel([2])
+  accepted(ws)
+  assert.deepEqual(states(), [false, false])
+  clock.advance(3000)
+  accepted(ws)
+  assert.deepEqual(states(), [false, false, true])
+  assert.equal(events.at(-1).bricks, 3)
+  // an unchanged board is still saved
+  client.pushModel([2])
+  clock.advance(3000)
+  assert.deepEqual(states(), [false, false, true])
+})
+
+test('the final model counts as saved only once accepted', () => {
+  const { ws, client, events } = seated()
+  client.pushModel([1], { final: true })
+  assert.equal(events.at(-1).saved, false)
+  accepted(ws)
+  assert.equal(events.at(-1).saved, true)
 })
 
 test('oversized thumbnails are skipped', () => {

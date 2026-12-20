@@ -8130,6 +8130,26 @@ competitionRoomEvent event c model =
         BuildGame.HostOk ->
             ( set { c | role = Competition.Host }, Cmd.none )
 
+        BuildGame.Accepted accepted ->
+            ( set { c | saved = accepted.saved }, Cmd.none )
+
+        BuildGame.SaveState saved ->
+            ( set { c | saved = saved }, Cmd.none )
+
+        BuildGame.NamePrompt stored ->
+            ( set
+                { c
+                    | status = Competition.NeedName
+                    , nameDraft =
+                        if String.isEmpty (String.trim stored) then
+                            c.nameDraft
+
+                        else
+                            stored
+                }
+            , Cmd.none
+            )
+
         BuildGame.ErrorEvent err ->
             case err.code of
                 "name_required" ->
@@ -8373,6 +8393,7 @@ competitionTimerPill model =
                     ]
                     [ FeatherIcons.clock |> FeatherIcons.withSize 14 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ]
                     , text (competitionPhaseText model.language phase)
+                    , competitionSaveState model c phase
                     ]
 
             else
@@ -8439,7 +8460,11 @@ competitionOverlay model =
                                     ( BuildGame.formatCountdown ms, "Building starts soon. You will have " ++ minutes ++ " minutes." )
 
                             Just BuildGame.Finished ->
-                                card ( "Aika loppui!", "Rakennelmasi on tallennettu." ) ( "Time's up!", "Your build has been saved." )
+                                if c.saved then
+                                    card ( "Aika loppui!", "Rakennelmasi on tallennettu." ) ( "Time's up!", "Your build is saved." )
+
+                                else
+                                    card ( "Aika loppui!", "Viimeisimmät muutokset eivät ehtineet tallentua." ) ( "Time's up!", "Your latest changes may not have been saved." )
 
                             _ ->
                                 text ""
@@ -9340,3 +9365,48 @@ setBuildAllowed model doc =
         && (gluedSignature doc == gluedSignature before)
         && not looseReference
         && List.all (\( key, n ) -> n <= Maybe.withDefault 0 (Dict.get key allowed)) (Dict.toList used)
+
+
+{-| A subtle saved / saving mark beside the countdown: the server confirmed the
+last build (`accepted`), or a change is still on its way.
+-}
+competitionSaveState : Model -> Competition -> BuildGame.Phase -> Html Msg
+competitionSaveState model c phase =
+    case ( c.status, phase ) of
+        ( Competition.Seated, BuildGame.Waiting _ ) ->
+            text ""
+
+        ( Competition.Seated, _ ) ->
+            span
+                [ Attr.attribute "data-testid" "save-state"
+                , Attr.attribute "data-saved"
+                    (if c.saved then
+                        "true"
+
+                     else
+                        "false"
+                    )
+                , Attr.style "font-weight" "500"
+                , Attr.style "font-size" "11px"
+                , Attr.style "opacity" "0.8"
+                , Attr.style "padding-left" "6px"
+                , Attr.style "border-left" "1px solid rgba(255, 255, 255, 0.4)"
+                ]
+                [ text
+                    (case ( model.language, c.saved ) of
+                        ( Fi, True ) ->
+                            "Tallennettu"
+
+                        ( Fi, False ) ->
+                            "Tallennetaan…"
+
+                        ( En, True ) ->
+                            "Saved"
+
+                        ( En, False ) ->
+                            "Saving…"
+                    )
+                ]
+
+        _ ->
+            text ""

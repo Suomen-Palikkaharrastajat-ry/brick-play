@@ -13,7 +13,6 @@ export const hostKeyKey = (roomId) => `brickplay.game.${roomId}.host`
 
 export const MODEL_INTERVAL_MS = 3000
 export const THUMB_INTERVAL_MS = 15000
-export const FIRST_THUMB_DELAY_MS = 1500
 export const PING_INTERVAL_MS = 25000
 export const RECONNECT_MIN_MS = 1000
 export const RECONNECT_MAX_MS = 15000
@@ -199,7 +198,9 @@ export class CompetitionClient {
     this.modelChangedSinceThumb = false
     this.lastThumbAt = -Infinity
     this.thumbTimer = null
-    this.sentAnyModel = false
+    this.inflight = [] // models sent, waiting for `accepted` / `rejected_build` / `throttled`
+    this.saved = true
+    this.nameConfirmed = false
   }
 
   emit(event) {
@@ -286,6 +287,9 @@ export class CompetitionClient {
       if (this.ws !== ws) return
       this.ws = null
       this.joined = false
+      // Models in flight on a closed socket are unknown; the reconnect sends the board again.
+      this.inflight = []
+      this.lastSentModel = null
       if (this.pingTimer !== null) this.clearInterval(this.pingTimer)
       this.pingTimer = null
       const final = FINAL_CLOSE_CODES.get(e?.code)
@@ -348,14 +352,31 @@ export class CompetitionClient {
         this.welcomed = true
         this.emit(toEvent(msg))
         if (this.role === 'participant') {
-          this.sendJoin()
+          if (this.needsNamePrompt(msg)) {
+            // First join of this competition on this device: ask for the name
+            // (prefilled with the stored one) before taking a seat (plan §17 Q4).
+            this.emit({ type: 'namePrompt', name: storageGet(this.storage, PLAYER_NAME_KEY) || '' })
+          } else {
+            this.sendJoin()
+          }
         } else {
           this.send({ type: 'spectate' })
           if (this.hostKey) this.send({ type: 'host_auth', hostKey: this.hostKey })
         }
         return
+      case 'accepted': {
+        const model = this.inflight.shift()
+        if (model !== undefined) this.lastAccepted = model
+        this.saved = this.inflight.length === 0 && this.latest === null
+        this.emit({ ...toEvent(msg), saved: this.saved })
+        // The first thumbnail follows the first accepted model; later ones
+        // keep the 15 s spacing.
+        if (this.modelChangedSinceThumb) this.scheduleThumb()
+        return
+      }
       case 'joined':
         this.joined = true
+        this.nameConfirmed = true
         if (typeof msg.name === 'string' && msg.name) storageSet(this.storage, PLAYER_NAME_KEY, msg.name)
         this.emit(toEvent(msg))
         if (this.latest !== null) this.flushModel()
@@ -402,6 +423,7 @@ export class CompetitionClient {
         if (this.lastFrameType === 'thumb') {
           this.scheduleThumb(wait)
         } else if (this.lastSentModel !== null) {
+          this.inflight.shift()
           if (this.latest === null) this.latest = this.lastSentModel
           this.lastSentModel = null
           if (this.modelTimer !== null) this.clearTimeout(this.modelTimer)
@@ -415,6 +437,7 @@ export class CompetitionClient {
       case 'rejected_build':
         // The server answers with `resync`; the board goes back to the last
         // accepted build, so whatever was waiting is stale.
+        this.inflight.shift()
         this.latest = null
         this.lastSentModel = null
         if (this.modelTimer !== null) this.clearTimeout(this.modelTimer)
@@ -422,9 +445,26 @@ export class CompetitionClient {
         this.modelTimer = null
         this.thumbTimer = null
         this.modelChangedSinceThumb = false
+        // The board goes back to the last accepted build.
+        this.setSaved(this.inflight.length === 0)
         return
       default:
     }
+  }
+
+  needsNamePrompt(welcome) {
+    if (this.nameConfirmed) return false
+    if (storageGet(this.storage, tokenKey(this.roomId)) || this.memoryToken) return false
+    // After the end nobody new can join: let the server say so without asking.
+    const endAt = Number(welcome?.settings?.endAt)
+    if (Number.isFinite(endAt) && Number(welcome.now) > endAt) return false
+    return true
+  }
+
+  setSaved(saved) {
+    if (this.saved === saved) return
+    this.saved = saved
+    this.emit({ type: 'saveState', saved })
   }
 
   sendJoin() {
@@ -440,6 +480,7 @@ export class CompetitionClient {
     const clean = String(name || '').trim()
     if (!clean) return
     storageSet(this.storage, PLAYER_NAME_KEY, clean)
+    this.nameConfirmed = true
     if (this.joined) return
     if (this.joinsOnSocket >= MAX_JOINS_PER_SOCKET && this.ws) {
       // Out of pre-join frames on this socket: the next `welcome` joins with
@@ -488,6 +529,7 @@ export class CompetitionClient {
     const b64 = bytesToBase64(bytes || [])
     if (b64.length > MAX_MODEL_CHARS) return
     this.latest = b64
+    if (b64 !== this.lastAccepted || this.inflight.length > 0) this.setSaved(false)
     if (final) {
       if (this.modelTimer !== null) this.clearTimeout(this.modelTimer)
       this.modelTimer = null
@@ -512,14 +554,15 @@ export class CompetitionClient {
     const b64 = this.latest
     if (b64 === this.lastSentModel) {
       this.latest = null
+      if (this.inflight.length === 0 && b64 === this.lastAccepted) this.setSaved(true)
       return
     }
     if (!this.send({ type: 'model', b: b64 })) return
     this.latest = null
     this.lastSentModel = b64
     this.lastModelAt = this.now()
+    this.inflight.push(b64)
     this.modelChangedSinceThumb = true
-    this.scheduleThumb()
   }
 
   scheduleThumb(retryIn) {
@@ -527,12 +570,7 @@ export class CompetitionClient {
       if (retryIn === undefined) return
       this.clearTimeout(this.thumbTimer)
     }
-    const wait =
-      retryIn ??
-      (this.sentAnyModel
-        ? Math.max(FIRST_THUMB_DELAY_MS, this.lastThumbAt + THUMB_INTERVAL_MS - this.now())
-        : FIRST_THUMB_DELAY_MS)
-    this.sentAnyModel = true
+    const wait = retryIn ?? Math.max(0, this.lastThumbAt + THUMB_INTERVAL_MS - this.now())
     this.thumbTimer = this.setTimeout(() => {
       this.thumbTimer = null
       this.sendThumb()

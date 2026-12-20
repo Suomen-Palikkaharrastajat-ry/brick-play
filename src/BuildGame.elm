@@ -1,7 +1,7 @@
 module BuildGame exposing
     ( Settings, Schedule, Phase(..)
     , defaultSettings, endAt, phaseOf, isBuilding
-    , clampMaxParticipants, clampBuildMinutes, maxParticipantsLimit
+    , clampMaxParticipants, clampBuildMinutes, maxParticipantsLimit, maxBuildMinutes
     , startAtFromClock, clockText, formatCountdown
     , Route, RouteRole(..), parseRoute
     , Kind(..), Event(..), Welcome, Joined, SeatUpdate, Counts, ErrorInfo, eventDecoder
@@ -17,7 +17,7 @@ the server messages, names, and the spectator grid layout.
 
 @docs Settings, Schedule, Phase
 @docs defaultSettings, endAt, phaseOf, isBuilding
-@docs clampMaxParticipants, clampBuildMinutes, maxParticipantsLimit
+@docs clampMaxParticipants, clampBuildMinutes, maxParticipantsLimit, maxBuildMinutes
 @docs startAtFromClock, clockText, formatCountdown
 @docs Route, RouteRole, parseRoute
 @docs Kind, Event, Welcome, Joined, SeatUpdate, Counts, ErrorInfo, eventDecoder
@@ -84,11 +84,18 @@ clampMaxParticipants =
     clamp 1 maxParticipantsLimit
 
 
-{-| Keep the building time within 1–240 minutes.
+{-| The longest building time, in minutes.
+-}
+maxBuildMinutes : Int
+maxBuildMinutes =
+    120
+
+
+{-| Keep the building time within 1–120 minutes.
 -}
 clampBuildMinutes : Int -> Int
 clampBuildMinutes =
-    clamp 1 240
+    clamp 1 maxBuildMinutes
 
 
 {-| When building time of dialog settings runs out (epoch milliseconds).
@@ -372,6 +379,9 @@ type Event
     | SeatRemoved Int
     | CountsEvent Counts
     | HostOk
+    | Accepted { modelAt : Maybe Int, bricks : Int, saved : Bool }
+    | SaveState Bool
+    | NamePrompt String
     | ErrorEvent ErrorInfo
     | Status String
     | Created { roomId : String, hostKey : String }
@@ -447,6 +457,18 @@ eventOfType kind =
 
         "host_ok" ->
             Decode.succeed HostOk
+
+        "accepted" ->
+            Decode.map3 (\modelAt bricks saved -> Accepted { modelAt = modelAt, bricks = bricks, saved = saved })
+                (optional "modelAt" Decode.int)
+                (optional "bricks" Decode.int |> Decode.map (Maybe.withDefault 0))
+                (optional "saved" Decode.bool |> Decode.map (Maybe.withDefault True))
+
+        "saveState" ->
+            Decode.map SaveState (Decode.field "saved" Decode.bool)
+
+        "namePrompt" ->
+            Decode.map NamePrompt (optional "name" Decode.string |> Decode.map (Maybe.withDefault ""))
 
         "error" ->
             Decode.map3 ErrorInfo

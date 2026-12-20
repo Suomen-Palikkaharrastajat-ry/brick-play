@@ -107,14 +107,14 @@ scheduleTests =
                         10 * 60000 + 5000
                 in
                 Expect.equal (Building (schedule.endAt - schedule.startAt - 5000)) (BuildGame.phaseOf (deviceNow + offset) schedule)
-        , test "the seat limit is 1–50 and building time 1–240" <|
+        , test "the seat limit is 1–50 and building time 1–120" <|
             \_ ->
-                Expect.equal [ 1, 50, 50, 1, 240 ]
+                Expect.equal [ 1, 50, 50, 1, 120 ]
                     [ BuildGame.clampMaxParticipants 0
                     , BuildGame.clampMaxParticipants 50
                     , BuildGame.clampMaxParticipants 51
                     , BuildGame.clampBuildMinutes 0
-                    , BuildGame.clampBuildMinutes 241
+                    , BuildGame.clampBuildMinutes 121
                     ]
         , test "formatCountdown rounds partial seconds up" <|
             \_ ->
@@ -267,6 +267,19 @@ eventTests =
                         , Ok (BuildGame.Status "open")
                         , Ok (BuildGame.Created { roomId = "K7P2X4Q", hostKey = "key" })
                         , Ok (BuildGame.CreateFailed "totp_required")
+                        ]
+        , test "accepted, saveState and namePrompt" <|
+            \_ ->
+                [ decodeEvent [ ( "type", Encode.string "accepted" ), ( "modelAt", Encode.int 12 ), ( "bricks", Encode.int 7 ), ( "saved", Encode.bool False ) ]
+                , decodeEvent [ ( "type", Encode.string "accepted" ), ( "modelAt", Encode.int 12 ), ( "bricks", Encode.int 7 ) ]
+                , decodeEvent [ ( "type", Encode.string "saveState" ), ( "saved", Encode.bool False ) ]
+                , decodeEvent [ ( "type", Encode.string "namePrompt" ), ( "name", Encode.string "Aino" ) ]
+                ]
+                    |> Expect.equal
+                        [ Ok (BuildGame.Accepted { modelAt = Just 12, bricks = 7, saved = False })
+                        , Ok (BuildGame.Accepted { modelAt = Just 12, bricks = 7, saved = True })
+                        , Ok (BuildGame.SaveState False)
+                        , Ok (BuildGame.NamePrompt "Aino")
                         ]
         , test "an unknown type is tolerated" <|
             \_ ->

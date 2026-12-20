@@ -77,6 +77,7 @@ type alias Competition =
     , confirmKick : Maybe Int
     , sawBuilding : Bool
     , finalSent : Bool
+    , saved : Bool
     }
 
 
@@ -101,6 +102,7 @@ init room role nameDraft =
     , confirmKick = Nothing
     , sawBuilding = False
     , finalSent = False
+    , saved = True
     }
 
 
