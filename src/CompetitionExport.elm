@@ -124,20 +124,48 @@ asciiChar c =
         '_'
 
 
-{-| One printable line of a label (control characters become spaces).
+{-| One printable line of a label (control characters become spaces). A
+label that would read as an LDraw meta command (`0 NOFILE`, `0 FILE x`,
+`0 STEP`, `0 !LDRAW_ORG`, `0 Name: x`, …) becomes a `//` comment, so a
+participant's name can't end a subfile early or start a new one.
 -}
 commentText : String -> String
 commentText label =
-    label
-        |> String.map
-            (\c ->
-                if Char.toCode c < 0x20 || Char.toCode c == 0x7F then
-                    ' '
+    let
+        printable =
+            label
+                |> String.map
+                    (\c ->
+                        if Char.toCode c < 0x20 || Char.toCode c == 0x7F then
+                            ' '
 
-                else
-                    c
-            )
-        |> String.trim
+                        else
+                            c
+                    )
+                |> String.trim
+
+        firstWord =
+            printable
+                |> String.words
+                |> List.head
+                |> Maybe.withDefault ""
+                |> String.toUpper
+    in
+    if
+        List.member firstWord metaKeywords
+            || List.any (\k -> String.startsWith k firstWord) [ "NAME:", "AUTHOR:", "!" ]
+    then
+        "// " ++ printable
+
+    else
+        printable
+
+
+{-| First words of `0` lines that LDraw tools read as commands, not as a title.
+-}
+metaKeywords : List String
+metaKeywords =
+    [ "FILE", "NOFILE", "STEP", "PAUSE", "CLEAR", "SAVE", "WRITE", "PRINT", "BFC", "ROTSTEP", "GHOST", "MLCAD", "LPUB", "LDCAD", "LEOCAD", "BUFEXCHG" ]
 
 
 type alias Build =

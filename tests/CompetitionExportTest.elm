@@ -139,6 +139,33 @@ mpdTests =
                 Document.placementsOf "01-aino.ldr" parsed
                     |> List.map (\p -> ( p.part, p.color ))
                     |> Expect.equal [ ( "3001.dat", 4 ), ( "3001.dat", 4 ) ]
+        , test "a name that reads as an LDraw meta command is written as a comment" <|
+            \_ ->
+                let
+                    tricky =
+                        CompetitionExport.toMpd
+                            { title = "T"
+                            , room = "ABCD"
+                            , entries =
+                                [ { seat = 1, label = "NOFILE", bytes = build [ ( 0, 0 ) ] }
+                                , { seat = 2, label = "FILE x.ldr", bytes = build [ ( 0, 0 ) ] }
+                                , { seat = 3, label = "!LDRAW_ORG Part", bytes = build [ ( 0, 0 ) ] }
+                                , { seat = 4, label = "name: y", bytes = build [ ( 0, 0 ) ] }
+                                ]
+                            }
+                in
+                Expect.all
+                    [ \t ->
+                        Document.parse t
+                            |> .submodels
+                            |> List.map (\s -> ( s.name, List.length (Document.placementsOf s.name (Document.parse t)) ))
+                            |> Expect.equal [ ( "kisa-abcd.ldr", 4 ), ( "01-nofile.ldr", 1 ), ( "02-file_x_ldr.ldr", 1 ), ( "03-ldraw_org_part.ldr", 1 ), ( "04-name_y.ldr", 1 ) ]
+                    , \t -> Expect.equal True (String.contains "\n0 // NOFILE\n" t)
+                    , \t -> Expect.equal True (String.contains "\n0 // FILE x.ldr\n" t)
+                    , \t -> Expect.equal True (String.contains "\n0 // !LDRAW_ORG Part\n" t)
+                    , \t -> Expect.equal True (String.contains "\n0 // name: y\n" t)
+                    ]
+                    tricky
         , test "no builds still gives a valid main model" <|
             \_ ->
                 CompetitionExport.toMpd { title = "T", room = "ABCD", entries = [] }
