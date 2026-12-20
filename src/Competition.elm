@@ -97,6 +97,7 @@ type alias Competition =
     , spotlightFit : Bool
     , remoteOpen : Bool
     , moreOpen : Bool
+    , hostKeyMissing : Bool
     }
 
 
@@ -128,6 +129,7 @@ init room role nameDraft =
     , spotlightFit = False
     , remoteOpen = False
     , moreOpen = False
+    , hostKeyMissing = False
     }
 
 

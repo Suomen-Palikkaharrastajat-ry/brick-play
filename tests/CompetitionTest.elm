@@ -479,6 +479,45 @@ spectatorTests =
                             |> Query.has [ Selector.attribute (attr "kick-seat-btn") ]
                     ]
                     watched
+        , test "#/game/ROOM/host without a stored key watches and says the host key is missing" <|
+            \_ ->
+                Tuple.first (init (flags "#/game/K7P2X4Q/host" (Just { roomId = "K7P2X4Q", role = "hostMissing" })))
+                    |> welcome setStarter
+                    |> seat []
+                    |> Expect.all
+                        [ \m -> Expect.equal (Just Competition.Spectator) (Maybe.map .role m.competition)
+                        , \m ->
+                            view m
+                                |> Query.fromHtml
+                                |> Query.find [ Selector.attribute (attr "competition-host-key-missing") ]
+                                |> Query.has [ Selector.text "Host key missing on this device." ]
+                        , \m ->
+                            view m
+                                |> Query.fromHtml
+                                |> Query.hasNot [ Selector.attribute (attr "kick-seat-btn") ]
+                        ]
+        , test "the spectator link and a host route with a stored key show no missing-key notice" <|
+            \_ ->
+                let
+                    keyed =
+                        Tuple.first (init (flags "#/game/K7P2X4Q/host" (Just { roomId = "K7P2X4Q", role = "host" })))
+                            |> welcome setStarter
+
+                    noNotice m =
+                        view m
+                            |> Query.fromHtml
+                            |> Query.hasNot [ Selector.attribute (attr "competition-host-key-missing") ]
+                in
+                Expect.all
+                    [ \_ -> noNotice spectator
+                    , \_ -> noNotice keyed
+                    , \_ -> Expect.equal (Just Competition.Spectator) (Maybe.map .role spectator.competition)
+                    , \_ -> Expect.equal (Just Competition.Spectator) (Maybe.map .role keyed.competition)
+                    , \_ ->
+                        Expect.equal (Just Competition.Host)
+                            (Maybe.map .role (send [ ( "type", Encode.string "host_ok" ) ] keyed).competition)
+                    ]
+                    ()
         , test "presentation mode shows the QR lobby while waiting" <|
             \_ ->
                 spectator

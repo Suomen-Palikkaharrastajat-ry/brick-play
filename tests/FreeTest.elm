@@ -8,6 +8,7 @@ button and `L`, the locks of a puzzle, and the two share links.
 import Expect
 import Free.Catalog as FreeCatalog
 import Html.Attributes as Attr
+import I18n exposing (Language(..))
 import Json.Encode as Encode
 import LDraw.Connectivity as Connectivity
 import LDraw.Document as Document
@@ -1176,5 +1177,40 @@ helpTests =
                         [ Query.has [ Selector.text "Touch controls" ]
                         , Query.has [ Selector.text "Double-tap a part" ]
                         , Query.hasNot [ Selector.text "Ctrl + Z" ]
+                        , Query.has [ Selector.text "Privacy" ]
+                        , Query.has [ Selector.text "7 days" ]
+                        , Query.has [ Selector.text "2 hours" ]
+                        , Query.has [ Selector.text "15 min" ]
+                        , Query.has [ Selector.text "Cloudflare" ]
                         ]
+        , test "help dialog renders Finnish Privacy section with Cloudflare retention facts" <|
+            \_ ->
+                let
+                    fiHelp =
+                        open ""
+                            |> update (SetLanguage Fi)
+                            |> Tuple.first
+                            |> update ToggleHelp
+                            |> Tuple.first
+                in
+                Query.fromHtml (view fiHelp)
+                    |> Expect.all
+                        [ Query.has [ Selector.text "Tietosuoja" ]
+                        , Query.has [ Selector.text "7 päivän" ]
+                        , Query.has [ Selector.text "2 tunnin" ]
+                        , Query.has [ Selector.text "15 min" ]
+                        , Query.has [ Selector.text "Cloudflaren" ]
+                        ]
+        , test "help dialog backdrop closes the help dialog on click" <|
+            \_ ->
+                let
+                    opened =
+                        open ""
+                            |> update ToggleHelp
+                            |> Tuple.first
+                in
+                Query.fromHtml (view opened)
+                    |> Query.find [ Selector.attribute (Attr.attribute "data-testid" "help-backdrop") ]
+                    |> Event.simulate Event.click
+                    |> Event.expect ToggleHelp
         ]

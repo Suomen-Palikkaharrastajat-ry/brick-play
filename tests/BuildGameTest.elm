@@ -59,12 +59,16 @@ routeTests =
             \_ ->
                 Expect.equal
                     [ Just { room = "K7P2X4Q", role = BuildGame.Spectator }
-                    , Just { room = "K7P2X4Q", role = BuildGame.Host "abcdefghijklmnopqrstuvwxyz_-0123" }
                     , Just { room = "K7P2X4Q", role = BuildGame.Spectator }
+                    , Just { room = "K7P2X4Q", role = BuildGame.Host }
+                    , Just { room = "K7P2X4Q", role = BuildGame.Host }
+                    , Just { room = "K7P2X4Q", role = BuildGame.Host }
                     ]
                     (List.map BuildGame.parseRoute
                         [ "#/game/K7P2X4Q/watch"
+                        , "#/game/K7P2X4Q/watch/abcdefghijklmnopqrstuvwxyz_-0123"
                         , "#/game/K7P2X4Q/host/abcdefghijklmnopqrstuvwxyz_-0123"
+                        , "#/game/K7P2X4Q/host"
                         , "#/game/K7P2X4Q/host/short"
                         ]
                     )
@@ -517,16 +521,18 @@ shareModalTests =
             \_ ->
                 Expect.equal [ FreeBuilding ]
                     (ShareModal.gameBaseKinds { free = False, hasInventory = False, hasPlacedUnglued = False })
-        , test "links come from the created room: participant, spectator, host" <|
+        , test "links come from the created room: participant, spectator, host, host view" <|
             \_ ->
                 Expect.equal
                     [ "https://example.com/play/#/game/K7P2X4Q"
                     , "https://example.com/play/#/game/K7P2X4Q/watch"
                     , "https://example.com/play/#/game/K7P2X4Q/host/abcdefghijklmnopqrstuvwxyz_-0123"
+                    , "https://example.com/play/#/game/K7P2X4Q/host"
                     ]
                     [ ShareModal.gameParticipantUrl setBuild.baseUrl "K7P2X4Q"
                     , ShareModal.gameSpectatorUrl setBuild.baseUrl "K7P2X4Q"
                     , ShareModal.gameHostUrl setBuild.baseUrl { roomId = "K7P2X4Q", hostKey = "abcdefghijklmnopqrstuvwxyz_-0123" }
+                    , ShareModal.gameHostViewUrl setBuild.baseUrl "K7P2X4Q"
                     ]
         , test "after creation the dialog shows the three links and locks the settings" <|
             \_ ->
@@ -545,12 +551,16 @@ shareModalTests =
                             >> Query.has [ Selector.disabled True ]
                         , Query.hasNot [ Selector.attribute (attr "data-testid" "game-create") ]
                         ]
-        , test "the host link shows only when asked for" <|
+        , test "the host link shows only when asked for; its open button leaves the key out of the address" <|
             \_ ->
                 ShareModal.view (config setBuild) (ShareModal.update ShareModal.ToggleHostLink created)
                     |> Query.fromHtml
-                    |> Query.find [ Selector.attribute (attr "data-testid" "game-host-card-open") ]
-                    |> Query.has [ Selector.attribute (href "https://example.com/play/#/game/K7P2X4Q/host/abcdefghijklmnopqrstuvwxyz_-0123") ]
+                    |> Expect.all
+                        [ Query.find [ Selector.attribute (attr "data-testid" "game-host-card-url") ]
+                            >> Query.has [ Selector.attribute (value "https://example.com/play/#/game/K7P2X4Q/host/abcdefghijklmnopqrstuvwxyz_-0123") ]
+                        , Query.find [ Selector.attribute (attr "data-testid" "game-host-card-open") ]
+                            >> Query.has [ Selector.attribute (href "https://example.com/play/#/game/K7P2X4Q/host") ]
+                        ]
         , test "a set starter from grouped loose parts carries no loose submodel reference" <|
             \_ ->
                 let

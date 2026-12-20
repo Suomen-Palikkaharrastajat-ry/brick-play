@@ -187,7 +187,7 @@ Projector (spectator link, presentation, follows the stage):
 Vote view:   [ QR  rakenna…/#/game/K7P2X4Q/vote ]  "Äänestä puhelimella" · 23 ääntä · Luovin · Hauskin
 Results:           🥈 Rakennelma 3      🥇 Aino (#7)      🥉 Rakennelma 12     (per category tab, auto-cycles)
 ```
-Host phone (host link → `/watch`, remote sheet):
+Host phone (host link → `/host`, remote sheet):
 ```
 ┌ Kisa K7P2X4Q · 04:12 [+5 min] ┐
 │ Näkymä: [Ruudukko][Esittely]  │

@@ -219,13 +219,15 @@ type alias Route =
     }
 
 
-{-| `#/game/ROOM` (participant), `#/game/ROOM/watch` (spectator) or
-`#/game/ROOM/host/KEY` (host).
+{-| `#/game/ROOM` (participant), `#/game/ROOM/watch` (spectator, never host)
+or `#/game/ROOM/host` with or without `/KEY` (host). The key itself is handled
+in `main.js` (`competitionRoute` in `competition.js`): it is stored on the
+device and removed from the address, so Elm never sees it.
 -}
 type RouteRole
     = Participant
     | Spectator
-    | Host String
+    | Host
 
 
 {-| Read a competition route from a URL or hash. A participant link ignores
@@ -265,15 +267,8 @@ routeOf room rest =
             "watch" :: _ ->
                 Just { room = upper, role = Spectator }
 
-            "host" :: key :: _ ->
-                if validHostKey key then
-                    Just { room = upper, role = Host key }
-
-                else
-                    Just { room = upper, role = Spectator }
-
-            "host" :: [] ->
-                Just { room = upper, role = Spectator }
+            "host" :: _ ->
+                Just { room = upper, role = Host }
 
             _ ->
                 Just { room = upper, role = Participant }
@@ -285,11 +280,6 @@ routeOf room rest =
 validRoom : String -> Bool
 validRoom room =
     String.length room >= 4 && String.length room <= 16 && String.all Char.isAlphaNum room && String.all isAscii room
-
-
-validHostKey : String -> Bool
-validHostKey key =
-    String.length key >= 22 && String.length key <= 64 && String.all (\c -> isAscii c && (Char.isAlphaNum c || c == '-' || c == '_')) key
 
 
 isAscii : Char -> Bool

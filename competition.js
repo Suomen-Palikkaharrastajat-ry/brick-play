@@ -135,6 +135,42 @@ function storageRemove(storage, key) {
  * browser cannot encode WebP (Safari/iOS hand back PNG, which the server
  * refuses), JPEG at 0.6 then 0.4. `null` when nothing fits in 60000 chars.
  */
+const COMPETITION_HASH =
+  /^#\/game\/([A-Za-z0-9]{4,16})(?:\/(watch|host)(?:\/([A-Za-z0-9_-]{22,64}))?)?(?:\/.*)?$/
+
+/**
+ * Read a competition route (docs/plans/competition-mode.md §2):
+ *
+ * - `#/game/ROOM` (any trailing `/b/...` ignored): participant.
+ * - `#/game/ROOM/watch`: spectator. Never authenticates as host, not even in
+ *   the browser that created the competition and holds its host key.
+ * - `#/game/ROOM/host/KEY`: host. The key is stored on this device
+ *   (`hostKeyKey(ROOM)`) and `rewriteHash` is `#/game/ROOM/host`, so the key
+ *   leaves the address bar and the history.
+ * - `#/game/ROOM/host`: host with the key stored on this device; without one
+ *   the role is `hostMissing` (a spectator told to open the host link).
+ *
+ * Returns `null` for other hashes, else `{ roomId, role, hostKey, rewriteHash }`
+ * with `role` one of `participant`, `spectator`, `host`, `hostMissing`.
+ */
+export function competitionRoute(hash, storage = globalThis.localStorage) {
+  const match = String(hash || '').match(COMPETITION_HASH)
+  if (!match) return null
+  const roomId = match[1].toUpperCase()
+  if (!match[2]) return { roomId, role: 'participant', hostKey: null, rewriteHash: null }
+  if (match[2] === 'watch') return { roomId, role: 'spectator', hostKey: null, rewriteHash: null }
+  const urlKey = match[3] || null
+  // Storage unavailable: a key from the link still works for this page.
+  if (urlKey) storageSet(storage, hostKeyKey(roomId), urlKey)
+  const hostKey = urlKey || storageGet(storage, hostKeyKey(roomId)) || null
+  return {
+    roomId,
+    role: hostKey ? 'host' : 'hostMissing',
+    hostKey,
+    rewriteHash: urlKey ? `#/game/${roomId}/host` : null,
+  }
+}
+
 export function encodeThumbnail(canvas) {
   const attempts = [
     ['image/webp', 0.5],
@@ -711,7 +747,8 @@ export class CompetitionClient {
 /**
  * Create a competition on the server: random room id and host key, POST, a
  * fresh id on 409 (up to 3 retries). The host key is stored for the room so
- * the spectator page authenticates as host. Throws an Error whose `code` is
+ * the keyless host page `#/game/ROOM/host` authenticates as host on this
+ * device (the spectator link `#/game/ROOM/watch` never does). Throws an Error whose `code` is
  * the server's error code (`rate_limited`, `quota_exceeded`,
  * `totp_required`, `totp_invalid`, `bad_starter`, …) or
  * `network` / `exists`.

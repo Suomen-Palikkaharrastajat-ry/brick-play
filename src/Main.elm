@@ -124,7 +124,7 @@ import Game.BuilderPad as BuilderPad exposing (GamepadRepeat, RepeatDir(..), Rep
 import Game.Gamepad as Gamepad
 import Game.XboxHints as XboxHints exposing (Button(..))
 import Gear.Placements as Placements
-import Html exposing (Html, button, div, h1, h2, header, input, li, p, span, text, ul)
+import Html exposing (Html, button, div, h1, h2, header, input, li, p, span, strong, text, ul)
 import Html.Attributes as Attr
 import Html.Events exposing (onClick, onFocus, onInput, preventDefaultOn)
 import Html.Keyed as Keyed
@@ -762,6 +762,10 @@ init : Flags -> ( Model, Cmd Msg )
 init flags =
     let
         competitionRoute =
+            -- `main.js` resolves the route (`competitionRoute` in
+            -- competition.js): "participant", "spectator", "host" (a host key
+            -- is on this device; the server confirms it with `host_ok`) or
+            -- "hostMissing" (`#/game/ROOM/host` without a stored key).
             case flags.competition of
                 Just c ->
                     Just
@@ -772,6 +776,7 @@ init flags =
 
                             else
                                 Competition.Spectator
+                        , hostKeyMissing = c.role == "hostMissing"
                         }
 
                 Nothing ->
@@ -785,6 +790,7 @@ init flags =
 
                                     else
                                         Competition.Spectator
+                                , hostKeyMissing = False
                                 }
                             )
 
@@ -1009,7 +1015,15 @@ init flags =
             , participants = Dict.empty
             , inspectedParticipant = Nothing
             , competition =
-                Maybe.map (\route -> Competition.init route.room route.role (Maybe.withDefault "" flags.playerName)) competitionRoute
+                Maybe.map
+                    (\route ->
+                        let
+                            fresh =
+                                Competition.init route.room route.role (Maybe.withDefault "" flags.playerName)
+                        in
+                        { fresh | hostKeyMissing = route.hostKeyMissing }
+                    )
+                    competitionRoute
             , reducedMotion = flags.reducedMotion
             , nowMillis = 0
             , motorSpeed = motorRpm
@@ -4635,11 +4649,25 @@ viewNormalBuilder model =
                 , Attr.style "z-index" "30"
                 , Attr.style "pointer-events" "none"
                 ]
-                [ if model.coarsePointer || isNarrow model then
-                    ShortcutHelp.viewTouchWithLanguage model.language { rows = helpRows model, onClose = ToggleHelp }
+                [ div
+                    [ Attr.attribute "data-testid" "help-backdrop"
+                    , Attr.attribute "aria-hidden" "true"
+                    , onClick ToggleHelp
+                    , Attr.style "position" "absolute"
+                    , Attr.style "inset" "0"
+                    , Attr.style "background" "color-mix(in srgb, var(--color-brand) 18%, transparent)"
+                    , Attr.style "pointer-events" "auto"
+                    ]
+                    []
+                , if model.coarsePointer || isNarrow model then
+                    ShortcutHelp.viewTouchWithSections model.language
+                        { rows = helpRows model, onClose = ToggleHelp }
+                        (privacyHelpSections model.language)
 
                   else
-                    ShortcutHelp.viewWithLanguage model.language { rows = helpRows model, onClose = ToggleHelp }
+                    ShortcutHelp.viewWithSections model.language
+                        { rows = helpRows model, onClose = ToggleHelp }
+                        (privacyHelpSections model.language)
                 ]
 
           else
@@ -7082,7 +7110,7 @@ helpRows model =
                       , ( "View (⧉)", "Monista valinta (vapaa) / kumoa" )
                       , ( "L3", "Vaihda siirtoaskelta (1 nuppi / ½ nuppi / hieno)" )
                       , ( "R3", "Ryhmälukko tai sovita näkymä" )
-                      , ( "LB / RB", "Vaihda palikkavälilehteä" )
+                      , ( "LB / RB", "Vaihda palikkavälilehteä (vapaa) / selaa telakkaa (sarja)" )
                       , ( "Menu (≡)", "Avaa tai sulje ohje" )
                       ]
                     )
@@ -7100,12 +7128,63 @@ helpRows model =
                       , ( "View (⧉)", "Duplicate selection (free) / undo" )
                       , ( "L3", "Cycle move step (1 stud / ½ stud / fine)" )
                       , ( "R3", "Toggle group lock or fit view" )
-                      , ( "LB / RB", "Switch catalog tab" )
+                      , ( "LB / RB", "Switch catalog tab (free) / browse dock (kit)" )
                       , ( "Menu (≡)", "Toggle help" )
                       ]
                     )
     in
     baseRows ++ [ gamepadSection ]
+
+
+{-| Privacy and Cloudflare data-retention notice for every Brick Play mode,
+appended to the shortcut / touch help dialog.
+-}
+privacyHelpSections : Language -> List (Html Msg)
+privacyHelpSections lang =
+    let
+        entry label body =
+            li
+                [ Attr.style "margin-bottom" "6px" ]
+                [ strong [] [ text (label ++ ": ") ]
+                , text body
+                ]
+    in
+    case lang of
+        Fi ->
+            [ ShortcutHelp.section "Tietosuoja"
+                [ ul
+                    [ Attr.style "margin" "0"
+                    , Attr.style "padding-left" "18px"
+                    ]
+                    [ entry "Oma rakentaminen"
+                        "Rakennelmat pysyvät omalla laitteellasi. Selaimen tallennustilassa säilytetään vain asetuksia (kieli, vinkkitila, kaatumissuoja ja paikallinen osakuvien välimuisti); mitään ei lähetetä palvelimelle."
+                    , entry "Jakolinkit (#b/...)"
+                        "Koko rakennelma tai sarja pakataan osoitteen #-osaan, jota selain ei lähetä palvelimelle."
+                    , entry "Live-rakentaminen ja Rinnakkaisleikki"
+                        "Rakennelmat, pikkukuvat, animaation tila ja osallistujien nimet kulkevat suoraan laitteiden välillä salattuna WebRTC-yhteytenä. Cloudflaren välityspalvelin välittää vain yhteyden muodostuksen (ja tarvittaessa salatun TURN-välityksen); mitään ei tallenneta levylle, ja huoneen tila tyhjenee heti yhteyksien sulkeuduttua (tai 15 min kuluttua ilman isäntää)."
+                    , entry "Kisa"
+                        "Rakennelmat, pikkukuvat, valittu näyttönimi ja järjestäjän tunnus tallennetaan Cloudflaren Durable Object -tietokantaan kisan ajaksi. Osallistujien nimet ovat oletuksena piilossa katsojilta (vain järjestäjä näkee ne ennen paljastamista). Kaikki huoneen tiedot poistetaan automaattisesti 7 päivän kuluttua kisan päättymisestä (tai 2 tunnin kuluttua, jos kukaan ei liity). IP-osoitettasi käytetään vain muistissa väärinkäytösten rajoittamiseen (enintään 1 tunti epäonnistuneille järjestäjäkoodeille), eikä sitä koskaan kirjoiteta tietokantaan."
+                    ]
+                ]
+            ]
+
+        En ->
+            [ ShortcutHelp.section "Privacy"
+                [ ul
+                    [ Attr.style "margin" "0"
+                    , Attr.style "padding-left" "18px"
+                    ]
+                    [ entry "Local building"
+                        "Builds stay on your device. Browser storage only keeps preferences (language, hint state, crash guard, and local part thumbnail cache); nothing is sent to a server."
+                    , entry "Share links (#b/...)"
+                        "The entire build or kit is packed into the URL # fragment, which browsers do not send to a server."
+                    , entry "Live crafting & Side-by-side play"
+                        "Builds, thumbnails, animation state, and participant names travel directly between devices over encrypted WebRTC. Our Cloudflare signaling server only relays connection setup (and encrypted TURN relay if needed); nothing is stored on disk, and room state clears immediately when connections close (or after 15 min without a host)."
+                    , entry "Competition"
+                        "Builds, thumbnails, chosen display name, and organizer label are stored in a Cloudflare Durable Object database during the competition. Participant names are hidden from spectators by default (only the host sees them until revealed). All room data is automatically deleted 7 days after the competition ends (or after 2 hours if nobody joins). Your IP address is used only in memory for abuse rate limiting (up to 1 hour for failed organizer codes) and is never written to the database."
+                    ]
+                ]
+            ]
 
 
 {-| Play or pause the machine. Highlighted while it runs, like the old
@@ -9000,6 +9079,7 @@ viewCompetitionGrid model c =
 
               else
                 text ""
+            , hostKeyMissingBanner model c
             , case c.status of
                 Competition.NotFound ->
                     gridNotice (t "Kisaa ei löydy" "Competition not found") (t "Tarkista linkki." "Check the link.")
@@ -9521,6 +9601,43 @@ gridButtonWith extra testId icon label maybeMsg =
             ++ extra
         )
         [ icon |> FeatherIcons.withSize 16 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ], text label ]
+
+
+{-| `#/game/ROOM/host` on a device without the host key: the page works as the
+spectator view and says how to become the host.
+-}
+hostKeyMissingBanner : Model -> Competition -> Html Msg
+hostKeyMissingBanner model c =
+    if c.hostKeyMissing && c.role /= Competition.Host then
+        div
+            [ Attr.attribute "data-testid" "competition-host-key-missing"
+            , Attr.attribute "role" "status"
+            , Attr.style "display" "flex"
+            , Attr.style "align-items" "flex-start"
+            , Attr.style "gap" "10px"
+            , Attr.style "margin" "8px 12px 0"
+            , Attr.style "padding" "10px 14px"
+            , Attr.style "border-radius" "8px"
+            , Attr.style "border" "1px solid rgba(253, 230, 138, 0.4)"
+            , Attr.style "background" "rgba(253, 230, 138, 0.08)"
+            , Attr.style "color" "#fde68a"
+            , Attr.style "font-size" "14px"
+            , Attr.style "line-height" "1.4"
+            ]
+            [ FeatherIcons.key |> FeatherIcons.withSize 16 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true", Attr.style "flex" "none", Attr.style "margin-top" "2px" ]
+            , div []
+                [ strong [] [ text (pickText model.language "Järjestäjän avain puuttuu tältä laitteelta." "Host key missing on this device.") ]
+                , text " "
+                , text
+                    (pickText model.language
+                        "Avaa järjestäjän linkki jakoikkunasta. Siihen asti näet kisan katsojana."
+                        "Open the host link from the share dialog. Until then you see the competition as a spectator."
+                    )
+                ]
+            ]
+
+    else
+        text ""
 
 
 gridNotice : String -> String -> Html Msg

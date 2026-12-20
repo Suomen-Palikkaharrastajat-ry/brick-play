@@ -6,7 +6,7 @@ import { initThumbnails } from './vendor/brick-studio/packages/brick-frame-viewp
 import { encodeHash, toUint8Array } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/url-hash-codec.js'
 import { Broadcaster, Viewer } from './share.js'
 import { canvasToPng, drawContactSheet } from './contact-sheet.js'
-import { CompetitionClient, createCompetition, encodeThumbnail, hostKeyKey, PLAYER_NAME_KEY } from './competition.js'
+import { CompetitionClient, competitionRoute, createCompetition, encodeThumbnail, PLAYER_NAME_KEY } from './competition.js'
 import { installBufferCache } from './webgl-buffer-cache.js'
 import { initCrashGuard } from './crash-guard.js'
 import { initWebglRecovery } from './webgl-recovery.js'
@@ -131,14 +131,10 @@ const signalingUrl = import.meta.env.VITE_SIGNALING_URL || 'https://broadcast-si
 
 // Competitions (docs/plans/competition-mode.md §2): #/game/ROOM (participant,
 // any trailing /b/... is ignored: the board comes from the server),
-// #/game/ROOM/watch (spectator) and #/game/ROOM/host/KEY (host: the key is
-// stored, then the address becomes the spectator link).
-const competitionMatch = initialHash.match(
-  /^#\/game\/([A-Za-z0-9]{4,16})(?:\/(watch|host)(?:\/([A-Za-z0-9_-]{22,64}))?)?(?:\/.*)?$/,
-)
-const competitionRoomId = competitionMatch ? competitionMatch[1].toUpperCase() : null
-const competitionRole = competitionMatch ? (competitionMatch[2] ? 'spectator' : 'participant') : null
-
+// #/game/ROOM/watch (spectator: never host, even in the creator's browser),
+// #/game/ROOM/host/KEY (host: the key is stored and the address becomes
+// #/game/ROOM/host) and #/game/ROOM/host (host with the stored key; without
+// one a spectator told that the host key is missing on this device).
 function readStored(key) {
   try {
     return window.localStorage.getItem(key)
@@ -147,21 +143,21 @@ function readStored(key) {
   }
 }
 
-if (competitionMatch && competitionMatch[2] === 'host' && competitionMatch[3]) {
-  try {
-    window.localStorage.setItem(hostKeyKey(competitionRoomId), competitionMatch[3])
-  } catch {
-    // Storage unavailable: host actions work for this page only.
-  }
-  window.history.replaceState(null, '', `#/game/${competitionRoomId}/watch`)
-  initialHash = `#/game/${competitionRoomId}/watch`
+let safeStorage = null
+try {
+  safeStorage = window.localStorage
+} catch {
+  safeStorage = null
 }
-const competitionHostKey =
-  competitionMatch && competitionMatch[2] === 'host' && competitionMatch[3]
-    ? competitionMatch[3]
-    : competitionRoomId
-      ? readStored(hostKeyKey(competitionRoomId))
-      : null
+
+const competitionRouteInfo = competitionRoute(initialHash, safeStorage)
+const competitionRoomId = competitionRouteInfo ? competitionRouteInfo.roomId : null
+const competitionRole = competitionRouteInfo ? competitionRouteInfo.role : null
+if (competitionRouteInfo?.rewriteHash) {
+  window.history.replaceState(null, '', competitionRouteInfo.rewriteHash)
+  initialHash = competitionRouteInfo.rewriteHash
+}
+const competitionHostKey = competitionRole === 'host' ? competitionRouteInfo.hostKey : null
 
 const runtime = initBricksRuntime({
   elm: Elm.Main,
@@ -492,8 +488,8 @@ if (competitionRoomId) {
   competition = new CompetitionClient({
     signalingUrl,
     roomId: competitionRoomId,
-    role: competitionRole,
-    hostKey: competitionRole === 'spectator' ? competitionHostKey : null,
+    role: competitionRole === 'participant' ? 'participant' : 'spectator',
+    hostKey: competitionHostKey,
     captureThumb,
     onEvent: sendCompetitionEvent,
   })

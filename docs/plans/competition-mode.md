@@ -35,11 +35,12 @@ PR #2's `#/game/ROOM/MAX.START.MIN/b/...` and `#/grid/ROOM/MAX.START.MIN` are dr
 | Who | Hash | Notes |
 |-----|------|-------|
 | Participant | `#/game/ROOM` | Board + kit come from the server (`welcome.starter`, then `joined.model`). Any trailing `/b/...` is **ignored**. The hash is not rewritten with the build (server holds it). |
-| Spectator | `#/game/ROOM/watch` | Read-only grid. With `brickplay.game.<ROOM>.host` in localStorage it authenticates as host. `#/game/ROOM/host` without a key = `watch`. |
-| Host | `#/game/ROOM/host/HOSTKEY` | JS stores the key in localStorage, then `replaceState`s to `#/game/ROOM/watch`. |
+| Spectator | `#/game/ROOM/watch` | Read-only grid. **Never** authenticates as host, not even in the browser that created the competition and holds the key (S2-3 fix). Safe to project. |
+| Host | `#/game/ROOM/host/HOSTKEY` | JS stores the key in localStorage (`brickplay.game.<ROOM>.host`), then `replaceState`s to `#/game/ROOM/host` (key out of the address bar). |
+| Host (stored key) | `#/game/ROOM/host` | Authenticates with the key stored on this device (the creating browser, or one that opened the host link). Without a stored key: the spectator grid plus a "host key missing on this device — open the host link from the share dialog" notice. The share dialog's "Open host view" button opens this keyless form. |
 
 `ROOM`: 7 chars from `ABCDEFGHJKLMNPQRSTUVWXYZ23456789` (existing generator); server accepts `^[A-Za-z0-9]{4,16}$`, uppercased, `CREATE` reserved.
-main.js regex: `^#\/game\/([A-Za-z0-9]{4,16})(?:\/(watch|host)(?:\/([A-Za-z0-9_-]{22,64}))?)?(?:\/.*)?$` (no 2nd group → participant).
+Route regex (`competitionRoute` in `competition.js`, used by main.js): `^#\/game\/([A-Za-z0-9]{4,16})(?:\/(watch|host)(?:\/([A-Za-z0-9_-]{22,64}))?)?(?:\/.*)?$` (no 2nd group → participant; a key after `watch` is ignored). Elm gets `competition.role` = `participant` / `spectator` / `host` / `hostMissing`.
 
 ## 3. Wire protocol (normative)
 
@@ -464,7 +465,7 @@ User decisions are collected as Q1–Q5 in `competition-mode-review.md`. Risks:
   - Two tabs of one browser → one seat; the older tab stops ("Open in another window"). There is no in-app take-over button; reloading that tab takes the seat back.
   - A kicked device can rejoin as a new seat after a reload (D5).
 - Thumbnails are client-rendered and can disagree with the model, or show anything (host can kick); the inspect view renders the accepted model.
-- Host link: whoever holds it is host. The `/watch` redirect and the collapsed host link limit leaks; project the spectator link.
+- Host link: whoever holds it is host. Removing the key from the address (`/host`) and the collapsed host link limit leaks; project the spectator link, which is never a host screen, even on the creator's device.
 - Spectator data:
   - Names (as typed) and builds are visible to anyone with the room id until purge. Room ids are 7 chars ≈ 35 bits, and WS upgrades are limited per IP.
   - Shared tablets reuse the stored name (Q4).

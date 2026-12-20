@@ -20,6 +20,7 @@ module ShareModal exposing
     , gameBaseKinds
     , gameErrorText
     , gameHostUrl
+    , gameHostViewUrl
     , gameParticipantUrl
     , gameSettings
     , gameSpectatorUrl
@@ -514,7 +515,18 @@ gameSpectatorUrl baseUrl roomId =
 -}
 gameHostUrl : String -> Created -> String
 gameHostUrl baseUrl created =
-    gameParticipantUrl baseUrl created.roomId ++ "/host/" ++ created.hostKey
+    gameHostViewUrl baseUrl created.roomId ++ "/" ++ created.hostKey
+
+
+{-| A competition's host view without the key: `${baseUrl}#/game/${roomId}/host`.
+It is the host only on a device that stored the key (the creating browser, or
+one that opened the host link); elsewhere it says the key is missing. The share
+dialog's "Open host view" button uses it, so the key stays out of the address
+bar and the browser history of the creating browser.
+-}
+gameHostViewUrl : String -> String -> String
+gameHostViewUrl baseUrl roomId =
+    gameParticipantUrl baseUrl roomId ++ "/host"
 
 
 {-| The starting payload a competition is created with: the chosen starting
@@ -2001,7 +2013,7 @@ viewGameColumn lang config model =
                         , hint = localized lang "Jaa rakentajille. Jokainen laite saa yhden paikan." "Share with builders. Each device gets one seat."
                         , url = gameParticipantUrl config.baseUrl created.roomId
                         , qr = model.showQr
-                        , openLabel = Nothing
+                        , open = Nothing
                         }
                     , viewGameLinkCard lang
                         config
@@ -2010,7 +2022,7 @@ viewGameColumn lang config model =
                         , hint = localized lang "Näyttää kaikkien rakennelmat. Turvallinen näyttää valkokankaalla." "Shows every build. Safe to put on a projector."
                         , url = gameSpectatorUrl config.baseUrl created.roomId
                         , qr = False
-                        , openLabel = Nothing
+                        , open = Nothing
                         }
                     , if model.showHostLink then
                         viewGameLinkCard lang
@@ -2020,7 +2032,11 @@ viewGameColumn lang config model =
                             , hint = localized lang "Avaa ruudukon järjestäjänä: aloita, lopeta ja poista osallistujia." "Opens the grid as host: start, end and remove participants."
                             , url = gameHostUrl config.baseUrl created
                             , qr = False
-                            , openLabel = Just (localized lang "Avaa järjestäjän näkymä" "Open host view")
+                            , open =
+                                Just
+                                    { label = localized lang "Avaa järjestäjän näkymä" "Open host view"
+                                    , url = gameHostViewUrl config.baseUrl created.roomId
+                                    }
                             }
 
                       else
@@ -2074,7 +2090,7 @@ localized lang fi en =
 viewGameLinkCard :
     Language
     -> Config msg
-    -> { testId : String, title : String, hint : String, url : String, qr : Bool, openLabel : Maybe String }
+    -> { testId : String, title : String, hint : String, url : String, qr : Bool, open : Maybe { label : String, url : String } }
     -> Html msg
 viewGameLinkCard lang config card =
     div
@@ -2125,10 +2141,10 @@ viewGameLinkCard lang config card =
                         (card.testId ++ "-copy")
                     ]
                ]
-            ++ (case card.openLabel of
-                    Just label ->
+            ++ (case card.open of
+                    Just open ->
                         [ Html.a
-                            [ Attr.href card.url
+                            [ Attr.href open.url
                             , Attr.target "_blank"
                             , Attr.rel "noopener noreferrer"
                             , Attr.attribute "data-testid" (card.testId ++ "-open")
@@ -2146,7 +2162,7 @@ viewGameLinkCard lang config card =
                             , Attr.style "background" Theme.panelSurface
                             , Attr.style "color" Theme.textPrimary
                             ]
-                            [ Icon.feather "grid", text label ]
+                            [ Icon.feather "grid", text open.label ]
                         ]
 
                     Nothing ->
