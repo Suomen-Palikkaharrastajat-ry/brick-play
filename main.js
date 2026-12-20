@@ -1,6 +1,7 @@
 import './main.css'
-import { strToU8, zipSync } from 'fflate'
 import { initBricksRuntime } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/initBricksRuntime.js'
+import { createQrCameraScanner } from './vendor/brick-studio/packages/brick-frame-game/runtime/qr-camera-scanner.js'
+import { setupBuilderShare } from './vendor/brick-studio/packages/brick-frame-game/runtime/builder-share.js'
 import { initSnapshots, copyWebglCanvasTo2d } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/snapshot.js'
 import { initThumbnails } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/thumbnail-pipeline.js'
 import { encodeHash, toUint8Array } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/url-hash-codec.js'
@@ -187,6 +188,11 @@ const runtime = initBricksRuntime({
 
 runtime.app?.ports?.rememberHintSeen?.subscribe(rememberHintSeen)
 setupGamepad(runtime.app?.ports, { maxSlots: 1 })
+const qrScanner = createQrCameraScanner(runtime.app?.ports)
+setupBuilderShare(runtime.app?.ports, {
+  defaultIoFilename: 'model.io',
+  qrScanner,
+})
 
 // A test-only bridge for deterministic browser acceptance tests. It is opt-in,
 // only present in Vite development mode, and routes pointer events through the
@@ -252,15 +258,6 @@ function downloadBlob(blob, filename) {
   link.remove()
   // Revoke later: some browsers start the download asynchronously.
   setTimeout(() => URL.revokeObjectURL(url), 10000)
-}
-
-if (runtime.app?.ports?.downloadStudioIo) {
-  runtime.app.ports.downloadStudioIo.subscribe(({ filename, ldrText }) => {
-    const zipData = zipSync({
-      'model.ldr': strToU8(ldrText),
-    })
-    downloadBlob(new Blob([zipData], { type: 'application/octet-stream' }), filename || 'model.io')
-  })
 }
 
 if (runtime.app?.ports?.copyTextToClipboard) {

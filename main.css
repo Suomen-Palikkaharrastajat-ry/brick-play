@@ -2,6 +2,7 @@
 @import "./vendor/brick-studio/packages/brick-frame-ui/theme.css";
 @source "./packages/ui-components/src";
 @source "./src";
+@source "./vendor/brick-studio/packages/brick-frame-game/src";
 
 /* iOS Safari: a root sized to the window's height runs under the toolbar that
    collapses and expands, so play fills the window with a fixed box. */

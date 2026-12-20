@@ -664,7 +664,7 @@ menuTests =
                 in
                 Query.fromHtml (view opened)
                     |> Expect.all
-                        [ Query.findAll [ Selector.attribute (Attr.attribute "role" "menuitem") ] >> Query.count (Expect.equal 5)
+                        [ Query.findAll [ Selector.attribute (Attr.attribute "role" "menuitem") ] >> Query.count (Expect.equal 6)
                         , Query.has [ Selector.attribute (Attr.attribute "aria-label" "Share...") ]
                         , Query.hasNot [ Selector.text "Share editable model" ]
                         , Query.hasNot [ Selector.text "Share parts set" ]

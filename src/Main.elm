@@ -104,7 +104,6 @@ per browser (`hintSeen`, a flag the JS side keeps in localStorage).
 -}
 
 import Array
-import Base64
 import Browser
 import Browser.Dom
 import Browser.Events
@@ -117,11 +116,13 @@ import Data
 import Dict exposing (Dict)
 import EmbeddedParts
 import FeatherIcons
-import Flate
 import Free.Catalog as FreeCatalog
+import Game.BuildLoad as BuildLoad
 import Game.BuilderLayout as BuilderLayout
 import Game.BuilderPad as BuilderPad exposing (GamepadRepeat, RepeatDir(..), RepeatSource(..), YButtonState)
 import Game.Gamepad as Gamepad
+import Game.Modal as Modal
+import Game.QrShare as QrShare
 import Game.XboxHints as XboxHints exposing (Button(..))
 import Gear.Placements as Placements
 import Html exposing (Html, button, div, h1, h2, header, input, li, p, span, strong, text, ul)
@@ -246,6 +247,7 @@ type alias Model =
     , snapshotModal : Maybe SnapshotModal.Model
     , savedTwoFingerOrbits : Maybe Bool
     , shareModal : Maybe ShareModal.Model
+    , loadModal : Maybe { pasteText : String, pasteError : Maybe String }
     , baseUrl : String
     , tidy : List Health.Fix
     , tidyOpen : Bool
@@ -464,6 +466,19 @@ type Msg
     | ApplyTidy
     | OpenShareModal
     | CloseShareModal
+    | OpenLoadModal
+    | CloseLoadModal
+    | LoadPasteChanged String
+    | SubmitLoadPaste
+    | RequestLoadClipboard
+    | LoadClipboardReceived String
+    | LoadClipboardFailed String
+    | OpenLoadQrScanner
+    | LoadQrScanned String
+    | LoadQrFailed String
+    | RequestLoadFile
+    | LoadFileReceived String
+    | LoadFileError String
     | SelectShareKind ShareModal.ShareKind
     | CopyShareUrl
     | DismissShareCopied
@@ -702,27 +717,8 @@ parseDirectBase64 hash =
 {-| Decode a base64url-encoded compressed binary payload into HashPayload.Payload.
 -}
 decodeBase64UrlPayload : String -> Maybe HashPayload.Payload
-decodeBase64UrlPayload b64 =
-    let
-        standardB64 =
-            b64
-                |> String.replace "-" "+"
-                |> String.replace "_" "/"
-
-        padded =
-            case modBy 4 (String.length standardB64) of
-                2 ->
-                    standardB64 ++ "=="
-
-                3 ->
-                    standardB64 ++ "="
-
-                _ ->
-                    standardB64
-    in
-    Base64.toBytes padded
-        |> Maybe.andThen Flate.inflate
-        |> Maybe.andThen HashPayload.decode
+decodeBase64UrlPayload =
+    BuildLoad.decodeBase64Payload
 
 
 {-| Default participant display name in chosen language.
@@ -980,6 +976,7 @@ init flags =
             , snapshotModal = Nothing
             , savedTwoFingerOrbits = Nothing
             , shareModal = Nothing
+            , loadModal = Nothing
             , baseUrl = Maybe.withDefault "https://rakenna.palikkaharrastajat.fi/" flags.baseUrl
             , tidy = []
             , tidyOpen = False
@@ -1336,6 +1333,9 @@ updateUnblocked msg model =
         _ ->
             if closesShareModal msg model then
                 ( syncKeyPause { model | shareModal = Nothing }, Cmd.none )
+
+            else if closesLoadModal msg model then
+                ( syncKeyPause { model | loadModal = Nothing }, Ports.closeQrScanner () )
 
             else if model.tidyOpen then
                 updateTidying msg model
@@ -1715,6 +1715,18 @@ closesShareModal msg model =
             False
 
 
+{-| Escape closes an open load modal before anything else sees the key.
+-}
+closesLoadModal : Msg -> Model -> Bool
+closesLoadModal msg model =
+    case ( model.loadModal, msg ) of
+        ( Just _, StudioMsg (Core.ViewportMsg (Viewport.KeyPressed keyEvent)) ) ->
+            ViewportShortcuts.closesDialog keyEvent
+
+        _ ->
+            False
+
+
 {-| Run a message, then bring the derived state up to date (`settle`). The dock
 asks for the pictures of its new parts when the parts it lists change.
 -}
@@ -1869,6 +1881,9 @@ runTestCommand value model =
 
     else if mutatesDocument && model.shareModal /= Nothing then
         ( model, reply (failure "Cannot send test input while the share modal is open") )
+
+    else if mutatesDocument && model.loadModal /= Nothing then
+        ( model, reply (failure "Cannot send test input while the load modal is open") )
 
     else
         case commandType of
@@ -2985,6 +3000,137 @@ step msg model =
             ( syncKeyPause { model | shareModal = Nothing }
             , Cmd.none
             )
+
+        OpenLoadModal ->
+            if not (canLoadBuild model) then
+                ( syncKeyPause { model | loadModal = Nothing }, Cmd.none )
+
+            else
+                ( syncKeyPause { model | menuOpen = False, loadModal = Just { pasteText = "", pasteError = Nothing } }
+                , Cmd.none
+                )
+
+        CloseLoadModal ->
+            ( syncKeyPause { model | loadModal = Nothing }
+            , Ports.closeQrScanner ()
+            )
+
+        LoadPasteChanged textVal ->
+            if not (canLoadBuild model) then
+                ( syncKeyPause { model | loadModal = Nothing }, Cmd.none )
+
+            else
+                ( { model | loadModal = Just { pasteText = textVal, pasteError = Nothing } }
+                , Cmd.none
+                )
+
+        SubmitLoadPaste ->
+            if not (canLoadBuild model) then
+                ( syncKeyPause { model | loadModal = Nothing }, Cmd.none )
+
+            else
+                let
+                    raw =
+                        model.loadModal |> Maybe.map .pasteText |> Maybe.withDefault ""
+                in
+                applyLoadInput raw model
+
+        RequestLoadClipboard ->
+            if not (canLoadBuild model) then
+                ( syncKeyPause { model | loadModal = Nothing }, Cmd.none )
+
+            else
+                ( model, Ports.readClipboard () )
+
+        LoadClipboardReceived raw ->
+            if not (canLoadBuild model) then
+                ( syncKeyPause { model | loadModal = Nothing }, Cmd.none )
+
+            else if String.isEmpty (String.trim raw) then
+                ( syncKeyPause { model | loadModal = Just { pasteText = raw, pasteError = Just (BuildLoad.clipboardEmptyMessage model.language) } }
+                , Cmd.none
+                )
+
+            else
+                applyLoadInput raw { model | loadModal = Just { pasteText = raw, pasteError = Nothing } }
+
+        LoadClipboardFailed reason ->
+            if not (canLoadBuild model) then
+                ( syncKeyPause { model | loadModal = Nothing }, Cmd.none )
+
+            else
+                let
+                    currentText =
+                        model.loadModal |> Maybe.map .pasteText |> Maybe.withDefault ""
+                in
+                ( syncKeyPause { model | loadModal = Just { pasteText = currentText, pasteError = Just (BuildLoad.clipboardErrorMessage model.language reason) } }
+                , Cmd.none
+                )
+
+        OpenLoadQrScanner ->
+            if not (canLoadBuild model) then
+                ( syncKeyPause { model | loadModal = Nothing }, Cmd.none )
+
+            else
+                ( model, Ports.openQrScanner () )
+
+        LoadQrScanned raw ->
+            if not (canLoadBuild model) then
+                ( syncKeyPause { model | loadModal = Nothing }, Cmd.none )
+
+            else
+                case QrShare.parseScannedForPlay raw of
+                    Ok hash ->
+                        applyLoadInput hash { model | loadModal = Just { pasteText = hash, pasteError = Nothing } }
+
+                    Err reason ->
+                        let
+                            currentText =
+                                model.loadModal |> Maybe.map .pasteText |> Maybe.withDefault ""
+                        in
+                        ( syncKeyPause { model | loadModal = Just { pasteText = currentText, pasteError = Just (qrRejectionMessage model.language reason) } }
+                        , Cmd.none
+                        )
+
+        LoadQrFailed err ->
+            if not (canLoadBuild model) then
+                ( syncKeyPause { model | loadModal = Nothing }, Cmd.none )
+
+            else
+                let
+                    currentText =
+                        model.loadModal |> Maybe.map .pasteText |> Maybe.withDefault ""
+                in
+                ( syncKeyPause { model | loadModal = Just { pasteText = currentText, pasteError = Just err } }
+                , Cmd.none
+                )
+
+        RequestLoadFile ->
+            if not (canLoadBuild model) then
+                ( syncKeyPause { model | loadModal = Nothing }, Cmd.none )
+
+            else
+                ( model, Ports.requestFileUpload () )
+
+        LoadFileReceived raw ->
+            if not (canLoadBuild model) then
+                ( syncKeyPause { model | loadModal = Nothing }, Cmd.none )
+
+            else
+                applyLoadInput raw model
+
+        LoadFileError err ->
+            if not (canLoadBuild model) then
+                ( syncKeyPause { model | loadModal = Nothing }, Cmd.none )
+
+            else
+                let
+                    currentText =
+                        model.loadModal |> Maybe.map .pasteText |> Maybe.withDefault ""
+                in
+                ( syncKeyPause { model | loadModal = Just { pasteText = currentText, pasteError = Just err } }
+                , Cmd.none
+                )
 
         SelectShareKind kind ->
             ( { model
@@ -4193,7 +4339,120 @@ ringAvoid model =
 
 syncKeyPause : Model -> Model
 syncKeyPause model =
-    { model | studio = Core.setHelpVisible (model.helpOpen || model.menuOpen || model.tidyOpen || model.shareModal /= Nothing) model.studio }
+    { model | studio = Core.setHelpVisible (model.helpOpen || model.menuOpen || model.tidyOpen || model.shareModal /= Nothing || model.loadModal /= Nothing) model.studio }
+
+
+canLoadBuild : Model -> Bool
+canLoadBuild model =
+    model.competition == Nothing && not (isReadOnlyBoard model)
+
+
+applyLoadInput : String -> Model -> ( Model, Cmd Msg )
+applyLoadInput raw model =
+    if not (canLoadBuild model) then
+        ( syncKeyPause { model | loadModal = Nothing }, Cmd.none )
+
+    else
+        case BuildLoad.decodeBuild Nothing raw of
+            Ok decoded ->
+                let
+                    isFree =
+                        decoded.mode == HashPayload.FreeBuilding
+
+                    inventory =
+                        if isFree then
+                            []
+
+                        else
+                            decoded.inventory
+
+                    doc =
+                        if not isFree && List.isEmpty inventory then
+                            List.foldl (\p acc -> Document.setGlued True p.id acc) decoded.document (Document.placements decoded.document)
+
+                        else
+                            decoded.document
+
+                    ( resetStudio, resetCmd, _ ) =
+                        Core.resetDocument doc model.studio
+
+                    ( fittedStudio, fitCmd ) =
+                        Core.fitView
+                            (resetStudio
+                                |> Core.setGlueEditable isFree
+                                |> Core.setPasteEnabled (isFree || not (List.isEmpty inventory))
+                                |> Core.clearSelection
+                            )
+                in
+                ( syncKeyPause
+                    (withTechnicSettings
+                        { model
+                            | studio = fittedStudio
+                            , free = isFree
+                            , inventory = inventory
+                            , ringPart = Nothing
+                            , loadModal = Nothing
+                        }
+                    )
+                , Cmd.batch
+                    [ Cmd.map StudioMsg resetCmd
+                    , Cmd.map StudioMsg fitCmd
+                    , Ports.closeQrScanner ()
+                    ]
+                )
+
+            Err err ->
+                let
+                    message =
+                        loadInputErrorMessage model.language err
+                in
+                ( syncKeyPause { model | loadModal = Just { pasteText = raw, pasteError = Just message } }
+                , Cmd.none
+                )
+
+
+loadInputErrorMessage : Language -> BuildLoad.InputError -> String
+loadInputErrorMessage lang err =
+    case ( lang, err ) of
+        ( Fi, BuildLoad.EmptyInput ) ->
+            "Liitä rakennuslinkki tai LDraw-teksti ensin."
+
+        ( En, BuildLoad.EmptyInput ) ->
+            "Paste a build link or LDraw text first."
+
+        ( Fi, BuildLoad.NoPlacementsInModel ) ->
+            "Rakennelmassa ei ole yhtään osaa."
+
+        ( En, BuildLoad.NoPlacementsInModel ) ->
+            "That build has no parts."
+
+        ( Fi, BuildLoad.InvalidInput ) ->
+            "Linkkiä tai LDraw-tekstiä ei voitu lukea."
+
+        ( En, BuildLoad.InvalidInput ) ->
+            "Could not read that build link or LDraw text."
+
+
+qrRejectionMessage : Language -> QrShare.ScanRejection -> String
+qrRejectionMessage lang reason =
+    case ( lang, reason ) of
+        ( Fi, QrShare.RoomLink ) ->
+            "Tuo QR-koodi on huonekutsu, ei rakennuslinkki."
+
+        ( En, QrShare.RoomLink ) ->
+            "That QR code is a room invite, not a build link."
+
+        ( Fi, QrShare.PlayLink ) ->
+            "Tuo QR-koodi on katselu- tai kisalinkki, ei rakennuslinkki."
+
+        ( En, QrShare.PlayLink ) ->
+            "That QR code is a viewer or competition link, not a build link."
+
+        ( Fi, _ ) ->
+            "Tuossa QR-koodissa ei ole kelvollista rakennuslinkkiä."
+
+        ( En, _ ) ->
+            "That QR code does not contain a valid build link."
 
 
 {-| Run a studio edit and forward its effects.
@@ -4430,6 +4689,23 @@ subscriptions model =
         , Ports.reverseParticipantUpdated ReverseParticipantUpdated
         , Ports.reverseParticipantLeft ReverseParticipantLeft
         , Ports.gamepadState GamepadUpdated
+        , if canLoadBuild model then
+            Sub.batch
+                [ Ports.clipboardRead LoadClipboardReceived
+                , Ports.clipboardReadFailed LoadClipboardFailed
+                , Ports.qrCodeScanned LoadQrScanned
+                , Ports.qrScannerError LoadQrFailed
+                , Ports.fileContentReceived LoadFileReceived
+                , Ports.fileLoadError LoadFileError
+                , if model.loadModal /= Nothing then
+                    Browser.Events.onKeyDown (Modal.modalKeyDecoder CloseLoadModal)
+
+                  else
+                    Sub.none
+                ]
+
+          else
+            Sub.none
         , Ports.competitionEvent CompetitionEvent
         , case model.competition of
             Just c ->
@@ -4723,6 +4999,89 @@ viewNormalBuilder model =
 
             Nothing ->
                 text ""
+        , if canLoadBuild model then
+            case model.loadModal of
+                Just lm ->
+                    Modal.loadBuildDialog
+                        { id = "play-load-build-dialog"
+                        , title =
+                            if model.language == Fi then
+                                "Lataa rakennelma"
+
+                            else
+                                "Load build"
+                        , closeLabel =
+                            if model.language == Fi then
+                                "Sulje"
+
+                            else
+                                "Close"
+                        , onClose = CloseLoadModal
+                        , controls =
+                            { layout = Modal.StackedPanel
+                            , pasteText = lm.pasteText
+                            , pasteError = lm.pasteError
+                            , placeholder =
+                                if model.language == Fi then
+                                    "#b/...-linkki tai LDraw-teksti"
+
+                                else
+                                    "#b/... link or LDraw text"
+                            , inputLabel =
+                                if model.language == Fi then
+                                    "Rakennelman linkki tai LDraw-teksti"
+
+                                else
+                                    "Build link or LDraw text"
+                            , submitLabel =
+                                if model.language == Fi then
+                                    "Lataa"
+
+                                else
+                                    "Load"
+                            , pasteClipboardLabel =
+                                if model.language == Fi then
+                                    "Liitä leikepöydältä"
+
+                                else
+                                    "Paste from clipboard"
+                            , scanQrLabel =
+                                if model.language == Fi then
+                                    "Skannaa QR-koodi"
+
+                                else
+                                    "Scan QR code"
+                            , uploadFile =
+                                Just
+                                    { label =
+                                        if model.language == Fi then
+                                            "Avaa tiedosto (.ldr / .mpd / .io)"
+
+                                        else
+                                            "Open file (.ldr / .mpd / .io)"
+                                    , onUpload = RequestLoadFile
+                                    }
+                            , copyLink = Nothing
+                            , hint =
+                                Just
+                                    (if model.language == Fi then
+                                        "Liitä #b/...-linkki, #model=...-linkki tai LDraw-teksti, skannaa QR-koodi tai avaa tiedosto."
+
+                                     else
+                                        "Paste a #b/... link, #model=... link, or LDraw text, scan a QR code, or open a file."
+                                    )
+                            , onPasteTextChanged = LoadPasteChanged
+                            , onSubmitPaste = SubmitLoadPaste
+                            , onPasteFromClipboard = RequestLoadClipboard
+                            , onOpenQrScanner = OpenLoadQrScanner
+                            }
+                        }
+
+                Nothing ->
+                    text ""
+
+          else
+            text ""
         , if model.tidyOpen then
             tidyPanel model
 
@@ -6210,12 +6569,28 @@ menuConfig model =
             , onSelect = SetLanguage
             }
     , items =
-        [ { label = I18n.menuDownloadIo model.language, shortcut = "", enabled = not (List.isEmpty (Core.getPlacements model.studio)), onSelect = MenuPicked DownloadIo }
-        , { label = I18n.menuUndo model.language, shortcut = "Ctrl+Z", enabled = Core.canUndo model.studio, onSelect = MenuPicked Undo }
-        , { label = I18n.menuRedo model.language, shortcut = "Ctrl+Shift+Z", enabled = Core.canRedo model.studio, onSelect = MenuPicked Redo }
-        , { label = I18n.menuDelete model.language, shortcut = "Del", enabled = Core.hasSelection model.studio, onSelect = MenuPicked Delete }
-        , { label = I18n.menuClear model.language, shortcut = "", enabled = clearable model, onSelect = MenuPicked Clear }
-        ]
+        (if canLoadBuild model then
+            [ { label =
+                    if model.language == Fi then
+                        "Lataa..."
+
+                    else
+                        "Load..."
+              , shortcut = ""
+              , enabled = True
+              , onSelect = MenuPicked OpenLoadModal
+              }
+            ]
+
+         else
+            []
+        )
+            ++ [ { label = I18n.menuDownloadIo model.language, shortcut = "", enabled = not (List.isEmpty (Core.getPlacements model.studio)), onSelect = MenuPicked DownloadIo }
+               , { label = I18n.menuUndo model.language, shortcut = "Ctrl+Z", enabled = Core.canUndo model.studio, onSelect = MenuPicked Undo }
+               , { label = I18n.menuRedo model.language, shortcut = "Ctrl+Shift+Z", enabled = Core.canRedo model.studio, onSelect = MenuPicked Redo }
+               , { label = I18n.menuDelete model.language, shortcut = "Del", enabled = Core.hasSelection model.studio, onSelect = MenuPicked Delete }
+               , { label = I18n.menuClear model.language, shortcut = "", enabled = clearable model, onSelect = MenuPicked Clear }
+               ]
     }
 
 
@@ -7433,6 +7808,8 @@ hasBlockingModal model =
         || model.tidyOpen
         || model.shareModal
         /= Nothing
+        || model.loadModal
+        /= Nothing
         || model.snapshotModal
         /= Nothing
 
@@ -7581,6 +7958,13 @@ handleGamepadUpdate raw model =
                 else if afterYRelease.shareModal /= Nothing then
                     if edges.b then
                         step CloseShareModal afterYRelease
+
+                    else
+                        ( afterYRelease, Cmd.none )
+
+                else if afterYRelease.loadModal /= Nothing then
+                    if edges.b then
+                        step CloseLoadModal afterYRelease
 
                     else
                         ( afterYRelease, Cmd.none )
