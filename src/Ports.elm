@@ -5,12 +5,17 @@ port module Ports exposing
     , broadcastViewersChanged
     , cancelSnapshot
     , captureRender
+    , clipboardRead
+    , clipboardReadFailed
+    , closeQrScanner
     , competitionCommand
     , competitionEvent
     , copyTextToClipboard
     , copyToClipboard
     , downloadStudioIo
     , dropReverseParticipant
+    , fileContentReceived
+    , fileLoadError
     , gamepadState
     , geometryFlattenFailed
     , geometryFlattened
@@ -18,10 +23,15 @@ port module Ports exposing
     , liveError
     , liveSnapshotReceived
     , liveStatusChanged
+    , openQrScanner
     , pushLiveAnimation
     , pushLiveSnapshot
     , pushReverseSnapshot
+    , qrCodeScanned
+    , qrScannerError
+    , readClipboard
     , rememberHintSeen
+    , requestFileUpload
     , requestGeometryFlatten
     , requestThumbnails
     , reverseParticipantLeft
@@ -253,3 +263,53 @@ port competitionCommand : Json.Encode.Value -> Cmd msg
 arrays), a connection `status`, or `created` / `createFailed` (see `BuildGame.eventDecoder`).
 -}
 port competitionEvent : (Json.Decode.Value -> msg) -> Sub msg
+
+
+{-| Open the native `.ldr`/`.mpd`/`.dat`/`.io` file picker (`initBricksRuntime`).
+-}
+port requestFileUpload : () -> Cmd msg
+
+
+{-| Contents of an uploaded or dropped LDraw file (`initBricksRuntime`).
+-}
+port fileContentReceived : (String -> msg) -> Sub msg
+
+
+{-| Error message when an uploaded or dropped LDraw file could not be read.
+-}
+port fileLoadError : (String -> msg) -> Sub msg
+
+
+{-| Ask JS to read plain text from the system clipboard (`builder-share.js`).
+-}
+port readClipboard : () -> Cmd msg
+
+
+{-| Plain text read from the system clipboard.
+-}
+port clipboardRead : (String -> msg) -> Sub msg
+
+
+{-| Clipboard read failed (`"denied"`, `"unsupported"`, or `"error"`).
+-}
+port clipboardReadFailed : (String -> msg) -> Sub msg
+
+
+{-| Open the camera QR code scanner overlay (`qr-camera-scanner.js`).
+-}
+port openQrScanner : () -> Cmd msg
+
+
+{-| Close the camera QR code scanner overlay (`qr-camera-scanner.js`).
+-}
+port closeQrScanner : () -> Cmd msg
+
+
+{-| Raw trimmed string decoded from a QR code (`qr-camera-scanner.js`).
+-}
+port qrCodeScanned : (String -> msg) -> Sub msg
+
+
+{-| Localized error message when the QR scanner fails to open or read.
+-}
+port qrScannerError : (String -> msg) -> Sub msg
