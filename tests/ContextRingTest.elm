@@ -1119,6 +1119,9 @@ flagsFor hash hintSeen coarse =
     , language = Just "en"
     , testApiEnabled = False
     , baseUrl = Nothing
+    , playerName = Nothing
+    , reducedMotion = False
+    , competition = Nothing
     }
 
 

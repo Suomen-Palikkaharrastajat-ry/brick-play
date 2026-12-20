@@ -68,6 +68,9 @@ flagsFor hash =
     , language = Just "en"
     , testApiEnabled = False
     , baseUrl = Nothing
+    , playerName = Nothing
+    , reducedMotion = False
+    , competition = Nothing
     }
 
 
@@ -85,6 +88,9 @@ flagsForBytes bytes =
     , language = Just "en"
     , testApiEnabled = False
     , baseUrl = Nothing
+    , playerName = Nothing
+    , reducedMotion = False
+    , competition = Nothing
     }
 
 

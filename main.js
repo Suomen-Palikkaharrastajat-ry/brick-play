@@ -5,6 +5,8 @@ import { initSnapshots, copyWebglCanvasTo2d } from './vendor/brick-studio/packag
 import { initThumbnails } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/thumbnail-pipeline.js'
 import { encodeHash, toUint8Array } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/url-hash-codec.js'
 import { Broadcaster, Viewer } from './share.js'
+import { canvasToPng, drawContactSheet } from './contact-sheet.js'
+import { CompetitionClient, createCompetition, encodeThumbnail, hostKeyKey, PLAYER_NAME_KEY } from './competition.js'
 import { installBufferCache } from './webgl-buffer-cache.js'
 import { initCrashGuard } from './crash-guard.js'
 import { initWebglRecovery } from './webgl-recovery.js'
@@ -127,6 +129,40 @@ const reverseHostRoomId = gridMatch ? gridMatch[1].toUpperCase() : null
 
 const signalingUrl = import.meta.env.VITE_SIGNALING_URL || 'https://broadcast-signaling.palikkaharrastajat.workers.dev'
 
+// Competitions (docs/plans/competition-mode.md §2): #/game/ROOM (participant,
+// any trailing /b/... is ignored: the board comes from the server),
+// #/game/ROOM/watch (spectator) and #/game/ROOM/host/KEY (host: the key is
+// stored, then the address becomes the spectator link).
+const competitionMatch = initialHash.match(
+  /^#\/game\/([A-Za-z0-9]{4,16})(?:\/(watch|host)(?:\/([A-Za-z0-9_-]{22,64}))?)?(?:\/.*)?$/,
+)
+const competitionRoomId = competitionMatch ? competitionMatch[1].toUpperCase() : null
+const competitionRole = competitionMatch ? (competitionMatch[2] ? 'spectator' : 'participant') : null
+
+function readStored(key) {
+  try {
+    return window.localStorage.getItem(key)
+  } catch {
+    return null
+  }
+}
+
+if (competitionMatch && competitionMatch[2] === 'host' && competitionMatch[3]) {
+  try {
+    window.localStorage.setItem(hostKeyKey(competitionRoomId), competitionMatch[3])
+  } catch {
+    // Storage unavailable: host actions work for this page only.
+  }
+  window.history.replaceState(null, '', `#/game/${competitionRoomId}/watch`)
+  initialHash = `#/game/${competitionRoomId}/watch`
+}
+const competitionHostKey =
+  competitionMatch && competitionMatch[2] === 'host' && competitionMatch[3]
+    ? competitionMatch[3]
+    : competitionRoomId
+      ? readStored(hostKeyKey(competitionRoomId))
+      : null
+
 const runtime = initBricksRuntime({
   elm: Elm.Main,
   node: document.getElementById('app'),
@@ -142,9 +178,12 @@ const runtime = initBricksRuntime({
     language: readLanguage(),
     testApiEnabled,
     baseUrl: window.location.origin + window.location.pathname,
+    playerName: readStored(PLAYER_NAME_KEY),
+    reducedMotion: Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches),
+    competition: competitionRoomId ? { roomId: competitionRoomId, role: competitionRole } : null,
   },
   initialHash,
-  syncUrlHash: !isViewer && !isReverseParticipant && !isReverseHost,
+  syncUrlHash: !isViewer && !isReverseParticipant && !isReverseHost && !competitionRoomId,
   useWindowResize: true,
   dragDropTarget: window,
   suppressGestureTarget: window,
@@ -207,20 +246,24 @@ if (runtime.app?.ports?.copyToClipboard) {
   })
 }
 
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = filename
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+  // Revoke later: some browsers start the download asynchronously.
+  setTimeout(() => URL.revokeObjectURL(url), 10000)
+}
+
 if (runtime.app?.ports?.downloadStudioIo) {
   runtime.app.ports.downloadStudioIo.subscribe(({ filename, ldrText }) => {
     const zipData = zipSync({
       'model.ldr': strToU8(ldrText),
     })
-    const blob = new Blob([zipData], { type: 'application/octet-stream' })
-    const url = URL.createObjectURL(blob)
-    const link = document.createElement('a')
-    link.href = url
-    link.download = filename || 'model.io'
-    document.body.appendChild(link)
-    link.click()
-    link.remove()
-    URL.revokeObjectURL(url)
+    downloadBlob(new Blob([zipData], { type: 'application/octet-stream' }), filename || 'model.io')
   })
 }
 
@@ -421,6 +464,107 @@ if (isViewer && viewerRoomId) {
     }
   })
 }
+
+// Competition: the board's picture for spectators, 256 px WebP, or JPEG where
+// the browser cannot encode WebP (§6.1).
+function captureThumb() {
+  const canvas = document.querySelector('canvas')
+  if (!canvas) return null
+  try {
+    const srcW = canvas.width || canvas.clientWidth || 320
+    const srcH = canvas.height || canvas.clientHeight || 240
+    const scale = Math.min(1, 256 / Math.max(srcW, srcH))
+    const offscreen = document.createElement('canvas')
+    offscreen.width = Math.max(1, Math.round(srcW * scale))
+    offscreen.height = Math.max(1, Math.round(srcH * scale))
+    const ctx = offscreen.getContext('2d')
+    if (!ctx) return null
+    copyWebglCanvasTo2d(canvas, ctx, offscreen.width, offscreen.height, false)
+    return encodeThumbnail(offscreen)
+  } catch {
+    return null
+  }
+}
+
+const sendCompetitionEvent = (event) => runtime.app?.ports?.competitionEvent?.send(event)
+let competition = null
+if (competitionRoomId) {
+  competition = new CompetitionClient({
+    signalingUrl,
+    roomId: competitionRoomId,
+    role: competitionRole,
+    hostKey: competitionRole === 'spectator' ? competitionHostKey : null,
+    captureThumb,
+    onEvent: sendCompetitionEvent,
+  })
+  competition.start()
+}
+
+runtime.app?.ports?.competitionCommand?.subscribe((command) => {
+  switch (command?.cmd) {
+    case 'create':
+      createCompetition(signalingUrl, {
+        settings: command.settings,
+        starterBytes: command.starter,
+        totp: command.totp || undefined,
+      })
+        .then((result) => sendCompetitionEvent({ type: 'created', roomId: result.roomId, hostKey: result.hostKey }))
+        .catch((err) => sendCompetitionEvent({ type: 'createFailed', error: err?.code || 'network' }))
+      break
+    case 'model':
+      competition?.pushModel(command.bytes, { final: Boolean(command.final) })
+      break
+    case 'setName':
+      competition?.setName(command.name)
+      break
+    case 'rename':
+      competition?.rename(command.name)
+      break
+    case 'kick':
+      competition?.kick(command.seat)
+      break
+    case 'startNow':
+      competition?.startNow()
+      break
+    case 'endNow':
+      competition?.endNow()
+      break
+    case 'extend':
+      competition?.extend(command.minutes)
+      break
+    case 'stageSet':
+      competition?.stageSet(command.patch)
+      break
+    case 'setNamesShown':
+      competition?.setNamesShown(command.shown)
+      break
+    case 'downloadText':
+      downloadBlob(new Blob([String(command.text ?? '')], { type: command.mime || 'text/plain' }), command.filename || 'download.txt')
+      break
+    case 'contactSheet': {
+      let date = ''
+      try {
+        date = new Date().toLocaleDateString(command.locale || undefined)
+      } catch {
+        date = ''
+      }
+      drawContactSheet({ ...command, date, footer: window.location.host })
+        .then(canvasToPng)
+        .then((blob) => downloadBlob(blob, command.filename || 'kisa.png'))
+        .catch((err) => console.error('[competition] contact sheet failed', err))
+      break
+    }
+    case 'fullscreen':
+      try {
+        if (command.on && !document.fullscreenElement) document.documentElement.requestFullscreen?.()?.catch?.(() => {})
+        if (!command.on && document.fullscreenElement) document.exitFullscreen?.()?.catch?.(() => {})
+      } catch {
+        // Fullscreen refused: presentation mode still fills the window.
+      }
+      break
+    default:
+  }
+})
 
 initSnapshots(runtime.app?.ports)
 
