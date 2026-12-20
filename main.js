@@ -5,7 +5,7 @@ import { initSnapshots, copyWebglCanvasTo2d } from './vendor/brick-studio/packag
 import { initThumbnails } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/thumbnail-pipeline.js'
 import { encodeHash, toUint8Array } from './vendor/brick-studio/packages/brick-frame-viewport/runtime/url-hash-codec.js'
 import { Broadcaster, Viewer } from './share.js'
-import { CompetitionClient, createCompetition, hostKeyKey, PLAYER_NAME_KEY } from './competition.js'
+import { CompetitionClient, createCompetition, encodeThumbnail, hostKeyKey, PLAYER_NAME_KEY } from './competition.js'
 import { installBufferCache } from './webgl-buffer-cache.js'
 import { initCrashGuard } from './crash-guard.js'
 import { initWebglRecovery } from './webgl-recovery.js'
@@ -459,7 +459,8 @@ if (isViewer && viewerRoomId) {
   })
 }
 
-// Competition: the board's picture for spectators, 256 px webp (§6.1).
+// Competition: the board's picture for spectators, 256 px WebP, or JPEG where
+// the browser cannot encode WebP (§6.1).
 function captureThumb() {
   const canvas = document.querySelector('canvas')
   if (!canvas) return null
@@ -473,11 +474,7 @@ function captureThumb() {
     const ctx = offscreen.getContext('2d')
     if (!ctx) return null
     copyWebglCanvasTo2d(canvas, ctx, offscreen.width, offscreen.height, false)
-    for (const quality of [0.5, 0.35]) {
-      const url = offscreen.toDataURL('image/webp', quality)
-      if (url.length <= 60000) return url
-    }
-    return null
+    return encodeThumbnail(offscreen)
   } catch {
     return null
   }

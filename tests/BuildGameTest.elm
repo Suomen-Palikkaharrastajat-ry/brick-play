@@ -439,14 +439,61 @@ shareModalTests =
                             >> Query.has [ Selector.attribute (value "https://example.com/play/#/game/K7P2X4Q") ]
                         , Query.find [ Selector.attribute (attr "data-testid" "game-spectator-card-url") ]
                             >> Query.has [ Selector.attribute (value "https://example.com/play/#/game/K7P2X4Q/watch") ]
-                        , Query.find [ Selector.attribute (attr "data-testid" "game-host-card-open") ]
-                            >> Query.has [ Selector.attribute (href "https://example.com/play/#/game/K7P2X4Q/host/abcdefghijklmnopqrstuvwxyz_-0123") ]
+                        , Query.has [ Selector.attribute (attr "data-testid" "game-show-host-link") ]
+                        , Query.hasNot [ Selector.attribute (attr "data-testid" "game-host-card") ]
                         , Query.find [ Selector.attribute (attr "data-testid" "game-max-participants") ]
                             >> Query.has [ Selector.disabled True ]
                         , Query.find [ Selector.attribute (attr "data-testid" "game-build-minutes") ]
                             >> Query.has [ Selector.disabled True ]
                         , Query.hasNot [ Selector.attribute (attr "data-testid" "game-create") ]
                         ]
+        , test "the host link shows only when asked for" <|
+            \_ ->
+                ShareModal.view (config setBuild) (ShareModal.update ShareModal.ToggleHostLink created)
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.attribute (attr "data-testid" "game-host-card-open") ]
+                    |> Query.has [ Selector.attribute (href "https://example.com/play/#/game/K7P2X4Q/host/abcdefghijklmnopqrstuvwxyz_-0123") ]
+        , test "a set starter from grouped loose parts carries no loose submodel reference" <|
+            \_ ->
+                let
+                    ( withA, a ) =
+                        Document.addPlacement "" { part = "3001.dat", color = 4, matrix = Mat4.makeTranslate (vec3 0 -24 0) } setBuild.document
+
+                    grouped =
+                        Document.groupIntoSubmodel "group" [ a, 1 ] withA
+
+                    build =
+                        { setBuild | document = grouped }
+
+                    starter =
+                        createField "starter" (Decode.list Decode.int) build (withClock (ShareModal.init Game) |> ShareModal.update (ShareModal.SetGameBase PartialSet))
+                in
+                case starter |> Maybe.andThen Studio.HashPayload.decodeBytes of
+                    Just payload ->
+                        Expect.equal ( 1, 2 ) ( List.length payload.document.submodels, List.length (Document.placements payload.document) )
+
+                    Nothing ->
+                        Expect.fail "no starter"
+        , test "a set base with an empty kit cannot be created, and says why" <|
+            \_ ->
+                let
+                    allGlued =
+                        { setBuild | free = True, inventory = [], document = List.foldl (\pl d -> Document.setGlued True pl.id d) setBuild.document (Document.placements setBuild.document) }
+
+                    sm =
+                        withClock (ShareModal.init Game) |> ShareModal.update (ShareModal.SetGameBase PartsSet)
+                in
+                Expect.all
+                    [ \_ -> Expect.equal Nothing (ShareModal.createCommand allGlued sm)
+                    , \_ -> Expect.notEqual Nothing (ShareModal.gameStarterProblem En allGlued sm)
+                    , \_ ->
+                        ShareModal.view (config allGlued) sm
+                            |> Query.fromHtml
+                            |> Query.find [ Selector.attribute (attr "data-testid" "game-create") ]
+                            |> Query.has [ Selector.disabled True ]
+                    , \_ -> Expect.equal Nothing (ShareModal.gameStarterProblem En allGlued (ShareModal.update (ShareModal.SetGameBase FreeBuilding) sm))
+                    ]
+                    ()
         , test "before creation there are no links, only the create button" <|
             \_ ->
                 ShareModal.view (config setBuild) (withClock (ShareModal.init Game))

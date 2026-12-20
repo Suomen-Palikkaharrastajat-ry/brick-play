@@ -13,9 +13,10 @@ import Html.Attributes
 import Json.Encode as Encode
 import LDraw.Document as Document
 import Link
-import Main exposing (Flags, Model, Msg(..), init, remainingCount, update, view)
+import Main exposing (Flags, Model, Msg(..), init, remainingCount, setBuildAllowed, update, view)
 import Math.Matrix4 as Mat4
 import Math.Vector3 exposing (vec3)
+import Studio.Core as Core
 import Test exposing (Test, describe, test)
 import Test.Html.Query as Query
 import Test.Html.Selector as Selector
@@ -26,6 +27,7 @@ suite : Test
 suite =
     describe "Competition in Main"
         [ participantTests
+        , setEditingTests
         , spectatorTests
         ]
 
@@ -83,12 +85,17 @@ send fields model =
 
 
 welcome : List Int -> Model -> Model
-welcome starter =
+welcome =
+    welcomeAs "set"
+
+
+welcomeAs : String -> List Int -> Model -> Model
+welcomeAs kind starter =
     send
         [ ( "type", Encode.string "welcome" )
         , ( "roomId", Encode.string "K7P2X4Q" )
         , ( "now", Encode.int startAt )
-        , ( "kind", Encode.string "set" )
+        , ( "kind", Encode.string kind )
         , ( "settings", settingsJson )
         , ( "seatsTaken", Encode.int 0 )
         , ( "starterBytes", Encode.list Encode.int starter )
@@ -232,6 +239,24 @@ participantTests =
                             |> Query.has [ Selector.text "The competition is full" ]
                     ]
                     full
+        , test "a second joined for the same seat (a reconnect) keeps the local board" <|
+            \_ ->
+                let
+                    edited =
+                        seated |> addFirst
+
+                    rejoined =
+                        joined [ ( "bytes", Encode.list Encode.int setStarter ), ( "resumed", Encode.bool True ) ] edited
+                in
+                Expect.equal (remainingCount edited) (remainingCount rejoined)
+        , test "another tab taking the seat shows the replaced notice" <|
+            \_ ->
+                seated
+                    |> send [ ( "type", Encode.string "status" ), ( "state", Encode.string "replaced" ) ]
+                    |> view
+                    |> Query.fromHtml
+                    |> Query.find [ Selector.attribute (attr "game-overlay-title") ]
+                    |> Query.has [ Selector.text "Open in another window" ]
         , test "name_required shows the name prompt" <|
             \_ ->
                 participant
@@ -240,6 +265,96 @@ participantTests =
                     |> view
                     |> Query.fromHtml
                     |> Query.has [ Selector.attribute (attr "name-prompt") ]
+        ]
+
+
+selectAll : Model -> Model
+selectAll model =
+    { model | studio = Core.selectAll model.studio }
+
+
+freeStarter : List Int
+freeStarter =
+    Link.freePayload Document.empty
+
+
+placementCount : Model -> Int
+placementCount model =
+    List.length (Document.placements model.studio.document)
+
+
+colours : Model -> List Int
+colours model =
+    List.map .color (Document.placements model.studio.document)
+
+
+setEditingTests : Test
+setEditingTests =
+    let
+        built =
+            seated |> addFirst |> addFirst |> selectAll
+
+        freeBuilt =
+            participant
+                |> welcomeAs "free" freeStarter
+                |> joined
+                    [ ( "bytes"
+                      , Encode.list Encode.int
+                            (Link.freePayload
+                                (Document.empty
+                                    |> Document.addPlacement "" { part = "3001.dat", color = 4, matrix = Mat4.makeTranslate (vec3 0 -24 0) }
+                                    |> Tuple.first
+                                )
+                            )
+                      )
+                    ]
+                |> at (startAt + 5000)
+                |> selectAll
+
+        after msg model =
+            Tuple.first (update msg model)
+    in
+    describe "set competition editing"
+        [ test "duplicate, paste, group, ungroup and group lock do nothing" <|
+            \_ ->
+                let
+                    copied =
+                        after Copy built
+                in
+                Expect.equal (List.repeat 6 (placementCount built))
+                    (List.map (\msg -> placementCount (after msg copied))
+                        [ Duplicate, Paste, Group, Ungroup, ToggleGroupLock, StudioMsg Core.DuplicateSelection ]
+                    )
+        , test "grouping is blocked: no submodel appears" <|
+            \_ -> Expect.equal 1 (List.length (after Group built).studio.document.submodels)
+        , test "recolouring the selection is blocked" <|
+            \_ -> Expect.equal (colours built) (colours (after (SetPaintColour 4) built))
+        , test "in a free competition recolouring works" <|
+            \_ ->
+                Expect.all
+                    [ \m -> Expect.equal [ 1 ] (colours (after (SetPaintColour 1) m))
+                    ]
+                    freeBuilt
+        , test "the safety net refuses boards the server would reject" <|
+            \_ ->
+                let
+                    doc =
+                        built.studio.document
+
+                    brick y =
+                        { part = "3001.dat", color = 14, matrix = Mat4.makeTranslate (vec3 0 y 0) }
+
+                    overKit =
+                        List.foldl (\y d -> Tuple.first (Document.addPlacement "" (brick y) d)) doc (List.map toFloat (List.range 1 9) |> List.map ((*) -24))
+
+                    foreignColour =
+                        Tuple.first (Document.addPlacement "" { part = "3001.dat", color = 4, matrix = Mat4.identity } doc)
+
+                    grouped =
+                        Document.groupIntoSubmodel "g" (List.map .id (Document.placements doc)) doc
+                in
+                Expect.equal [ True, False, False, False ]
+                    (List.map (setBuildAllowed built) [ doc, overKit, foreignColour, grouped ])
         ]
 
 

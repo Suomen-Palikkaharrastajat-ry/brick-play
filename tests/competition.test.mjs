@@ -12,6 +12,7 @@ import {
   hostKeyKey,
   PLAYER_NAME_KEY,
   toEvent,
+  encodeThumbnail,
 } from '../competition.js'
 
 // ── Fakes ─────────────────────────────────────────────────────────────────────
@@ -518,4 +519,32 @@ test('createCompetition reports network failures', async () => {
     throw new Error('offline')
   }
   await assert.rejects(createCompetition('https://s', createArgs, { fetch, storage: fakeStorage(), crypto: fakeCrypto() }), { code: 'network' })
+})
+
+// ── Thumbnails ────────────────────────────────────────────────────────────────
+
+test('thumbnails are WebP where the browser can encode it', () => {
+  const canvas = { toDataURL: (type, q) => `data:${type};base64,` + 'A'.repeat(q === 0.5 ? 70000 : 100) }
+  assert.equal(encodeThumbnail(canvas), 'data:image/webp;base64,' + 'A'.repeat(100))
+})
+
+test('a browser that returns PNG for WebP (Safari) falls back to JPEG', () => {
+  const calls = []
+  const canvas = {
+    toDataURL: (type, q) => {
+      calls.push([type, q])
+      return type === 'image/jpeg' ? `data:image/jpeg;base64,${q}` : 'data:image/png;base64,AAAA'
+    },
+  }
+  assert.equal(encodeThumbnail(canvas), 'data:image/jpeg;base64,0.6')
+  assert.deepEqual(calls, [
+    ['image/webp', 0.5],
+    ['image/webp', 0.35],
+    ['image/jpeg', 0.6],
+  ])
+})
+
+test('a thumbnail too large in every format is skipped', () => {
+  const canvas = { toDataURL: (type) => `data:${type};base64,` + 'A'.repeat(60001) }
+  assert.equal(encodeThumbnail(canvas), null)
 })

@@ -20,6 +20,7 @@ module Main exposing
     , parseReverseParticipantRoom
     , remainingCount
     , remainingForItem
+    , setBuildAllowed
     , shareHash
     , snapshotAnimationMotion
     , snapshotAnimationPlan
@@ -1289,6 +1290,20 @@ update msg model =
             runTestCommand payload model
 
         _ ->
+            if competitionSetParticipant model && blockedInSetCompetition msg then
+                ( model, Cmd.none )
+
+            else
+                updateUnblocked msg model
+
+
+updateUnblocked : Msg -> Model -> ( Model, Cmd Msg )
+updateUnblocked msg model =
+    case msg of
+        TestCommand payload ->
+            runTestCommand payload model
+
+        _ ->
             if closesShareModal msg model then
                 ( syncKeyPause { model | shareModal = Nothing }, Cmd.none )
 
@@ -1682,7 +1697,10 @@ updateApp msg model =
         -- A competition participant's board stays as it is outside building
         -- time, whichever path tried to edit it; only the server's own
         -- messages (`applyPayload`) replace it.
-        next =
+        ( next, guardCmd ) =
+            setCompetitionGuard msg model lockedNext
+
+        lockedNext =
             if competitionLocked model && not (isCompetitionMsg msg) && stepped.studio.document /= model.studio.document then
                 let
                     steppedStudio =
@@ -1767,7 +1785,7 @@ updateApp msg model =
         ( hinted, hintCmd ) =
             withHint settled
     in
-    ( hinted, Cmd.batch [ cmd, dockCmd, hashCmd, liveCmd, liveAnimationCmd, reverseSnapshotCmd, competitionCmd, hintCmd ] )
+    ( hinted, Cmd.batch [ cmd, guardCmd, dockCmd, hashCmd, liveCmd, liveAnimationCmd, reverseSnapshotCmd, competitionCmd, hintCmd ] )
 
 
 {-| Handle the opt-in dev browser bridge. `dragLDraw` projects world-space
@@ -2455,7 +2473,8 @@ step msg model =
         SetPaintColour colour ->
             let
                 ( nextModel, cmd ) =
-                    if Core.hasSelection model.studio then
+                    -- A set competition's parts keep their kit colours.
+                    if Core.hasSelection model.studio && not (competitionSetParticipant model) then
                         runCore (Core.recolorSelection colour) model
 
                     else
@@ -6260,9 +6279,9 @@ ringConfig model id =
     , movable = Core.selectionMovable model.studio
     , canCut = Core.selectionMovable model.studio && Core.hasSelection model.studio
     , canCopy = Core.hasSelection model.studio
-    , canPaste = Core.hasClipboard model.studio
-    , canGroup = Core.canGroup model.studio
-    , canUngroup = Core.canUngroup model.studio
+    , canPaste = Core.hasClipboard model.studio && not (competitionSetParticipant model)
+    , canGroup = Core.canGroup model.studio && not (competitionSetParticipant model)
+    , canUngroup = Core.canUngroup model.studio && not (competitionSetParticipant model)
     , step = model.stepSize
     , coarsePointer = model.coarsePointer || isNarrow model
     , onTurn = TurnSelection
@@ -8197,7 +8216,8 @@ applyPayload payload model =
         studio =
             resetStudio
                 |> Core.setGlueEditable isFree
-                |> Core.setPasteEnabled (isFree || not (List.isEmpty inventory))
+                -- A set competition offers only its kit: no paste (plan §6.3).
+                |> Core.setPasteEnabled isFree
                 |> Core.clearSelection
     in
     ( withTechnicSettings { model | studio = studio, free = isFree, inventory = inventory, ringPart = Nothing }
@@ -9171,3 +9191,152 @@ competitionSeatsText c =
                     0
     in
     String.fromInt taken ++ " / " ++ String.fromInt max
+
+
+{-| A participant of a `set` competition: builds only with the kit around the
+glued base.
+-}
+competitionSetParticipant : Model -> Bool
+competitionSetParticipant model =
+    case model.competition of
+        Just c ->
+            c.role == Competition.Participant && c.kind == Just BuildGame.Set
+
+        Nothing ->
+            False
+
+
+{-| Edits a set competition does not allow, because the server would reject
+the build (plan §4.2, §6.3): paste and duplicate can exceed the kit; grouping
+makes a new submodel with a loose reference, or glues loose parts through a
+glued group.
+-}
+blockedInSetCompetition : Msg -> Bool
+blockedInSetCompetition msg =
+    case msg of
+        Paste ->
+            True
+
+        Duplicate ->
+            True
+
+        Group ->
+            True
+
+        Ungroup ->
+            True
+
+        ToggleGroupLock ->
+            True
+
+        StudioMsg Core.DuplicateSelection ->
+            True
+
+        StudioMsg Core.PasteClipboard ->
+            True
+
+        StudioMsg Core.GroupSelection ->
+            True
+
+        StudioMsg Core.ExplodeSelection ->
+            True
+
+        StudioMsg Core.ToggleGroupLock ->
+            True
+
+        StudioMsg (Core.SetColorSelection _) ->
+            True
+
+        _ ->
+            False
+
+
+{-| The safety net behind `blockedInSetCompetition`: in a set competition, an
+edit that turns an acceptable build into one the server rejects (whatever path
+made it, a keyboard shortcut inside the studio included) is undone, so a
+participant never gets into a reject → resync loop.
+-}
+setCompetitionGuard : Msg -> Model -> Model -> ( Model, Cmd Msg )
+setCompetitionGuard msg before after =
+    if
+        competitionSetParticipant before
+            && not (isCompetitionMsg msg)
+            && after.studio.document
+            /= before.studio.document
+            && setBuildAllowed before before.studio.document
+            && not (setBuildAllowed before after.studio.document)
+    then
+        let
+            ( resetStudio, studioCmd, _ ) =
+                Core.resetDocument before.studio.document after.studio
+
+            ( toasted, toastCmd ) =
+                showToast
+                    (case before.language of
+                        Fi ->
+                            "Kisassa rakennetaan vain annetuilla osilla"
+
+                        En ->
+                            "In this competition you build with the given parts only"
+                    )
+                    { after | studio = resetStudio, inventory = before.inventory, ringPart = Nothing }
+        in
+        ( toasted, Cmd.batch [ Cmd.map StudioMsg studioCmd, toastCmd ] )
+
+    else
+        ( after, Cmd.none )
+
+
+{-| Whether a board would pass the server's set-competition checks against
+the board before it: same submodels, the glued base untouched, no loose submodel
+reference, and loose parts within the kit.
+-}
+setBuildAllowed : Model -> Document.Document -> Bool
+setBuildAllowed model doc =
+    let
+        before =
+            model.studio.document
+
+        names d =
+            List.map (.name >> Document.normalise) d.submodels |> List.sort
+
+        glued d =
+            Document.gluedIds d
+
+        gluedSignature d =
+            Document.placements d
+                |> List.filter (\p -> Set.member p.id (glued d))
+                |> List.map
+                    (\p ->
+                        let
+                            r =
+                                Mat4.toRecord p.matrix
+                        in
+                        String.join ","
+                            (String.toLower p.part
+                                :: String.fromInt p.color
+                                :: List.map String.fromFloat [ r.m11, r.m12, r.m13, r.m14, r.m21, r.m22, r.m23, r.m24, r.m31, r.m32, r.m33, r.m34 ]
+                            )
+                    )
+                |> List.sort
+
+        looseLeaves =
+            Document.placements doc
+                |> List.filter (\p -> not (Set.member p.id (glued doc)))
+
+        looseReference =
+            List.any (\p -> Document.isSubmodelReference p doc) looseLeaves
+
+        kitKey part color =
+            String.toLower part ++ ":" ++ String.fromInt color
+
+        allowed =
+            List.foldl (\item acc -> Dict.update (kitKey item.part item.color) (Maybe.withDefault 0 >> (+) item.count >> Just) acc) Dict.empty model.inventory
+
+        used =
+            List.foldl (\p acc -> Dict.update (kitKey p.part p.color) (Maybe.withDefault 0 >> (+) 1 >> Just) acc) Dict.empty looseLeaves
+    in
+    (names doc == names before)
+        && (gluedSignature doc == gluedSignature before)
+        && not looseReference
+        && List.all (\( key, n ) -> n <= Maybe.withDefault 0 (Dict.get key allowed)) (Dict.toList used)

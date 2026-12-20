@@ -122,6 +122,30 @@ function storageRemove(storage, key) {
   }
 }
 
+/**
+ * A thumbnail data URL from a 2D canvas: WebP at 0.5 then 0.35, or, when the
+ * browser cannot encode WebP (Safari/iOS hand back PNG, which the server
+ * refuses), JPEG at 0.6 then 0.4. `null` when nothing fits in 60000 chars.
+ */
+export function encodeThumbnail(canvas) {
+  const attempts = [
+    ['image/webp', 0.5],
+    ['image/webp', 0.35],
+    ['image/jpeg', 0.6],
+    ['image/jpeg', 0.4],
+  ]
+  for (const [type, quality] of attempts) {
+    let url
+    try {
+      url = canvas.toDataURL(type, quality)
+    } catch {
+      continue
+    }
+    if (typeof url === 'string' && url.startsWith(`data:${type};base64,`) && url.length <= MAX_THUMB_CHARS) return url
+  }
+  return null
+}
+
 /** A server message as the Elm side wants it: payload base64 → byte arrays. */
 export function toEvent(msg) {
   const event = { ...msg }
