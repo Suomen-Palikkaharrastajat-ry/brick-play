@@ -73,11 +73,28 @@ with sync_playwright() as p:
     part_url = BASE + "#/game/" + room
     # open host view
     host.screenshot(path=OUT+"02b-host-link-revealed.png")
+    open_href = host.get_attribute('[data-testid="game-host-card-open"]', "href")
+    check("'Open host view' leaves the key out of the address", open_href.endswith("#/game/" + room + "/host"), open_href)
     host = hc.new_page(); host.on("pageerror", lambda e: L("[host] pageerror", e))
     host.goto(hosturl); host.wait_for_timeout(3000)
-    check("host url rewritten to watch", host.url.endswith("/watch"), host.url)
+    check("host url rewritten to /host (key removed)", host.url.endswith("#/game/" + room + "/host"), host.url)
     host.wait_for_selector('[data-testid="start-now"]', timeout=10000)
     check("host_ok -> host controls", True)
+    # S2-3: the spectator link is never host, even in the browser holding the key
+    screen = hc.new_page(); screen.on("pageerror", lambda e: L("[screen] pageerror", e))
+    screen.goto(BASE + "#/game/" + room + "/watch"); screen.wait_for_timeout(3000)
+    check("S2-3: /watch in the host's browser is a spectator (no host_auth, no host controls)",
+          screen.locator('[data-testid="start-now"]').count() == 0
+          and not any('"type":"host_auth"' in x for x in screen.evaluate("window.__sent")))
+    screen.close()
+    # /host on a device without the key: spectator + "host key missing" notice
+    mc, missing = ctx("nokey")
+    missing.goto(BASE + "#/game/" + room + "/host"); missing.wait_for_timeout(3000)
+    check("/host without a stored key says the key is missing and has no host controls",
+          missing.locator('[data-testid="competition-host-key-missing"]').count() == 1
+          and missing.locator('[data-testid="start-now"]').count() == 0)
+    missing.screenshot(path=OUT+"02c-host-key-missing.png")
+    mc.close()
 
     # ---- participants
     parts = []

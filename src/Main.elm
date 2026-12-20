@@ -124,7 +124,7 @@ import Game.BuilderPad as BuilderPad exposing (GamepadRepeat, RepeatDir(..), Rep
 import Game.Gamepad as Gamepad
 import Game.XboxHints as XboxHints exposing (Button(..))
 import Gear.Placements as Placements
-import Html exposing (Html, button, div, h1, h2, header, input, li, p, span, text, ul)
+import Html exposing (Html, button, div, h1, h2, header, input, li, p, span, strong, text, ul)
 import Html.Attributes as Attr
 import Html.Events exposing (onClick, onFocus, onInput, preventDefaultOn)
 import Html.Keyed as Keyed
@@ -762,6 +762,10 @@ init : Flags -> ( Model, Cmd Msg )
 init flags =
     let
         competitionRoute =
+            -- `main.js` resolves the route (`competitionRoute` in
+            -- competition.js): "participant", "spectator", "host" (a host key
+            -- is on this device; the server confirms it with `host_ok`) or
+            -- "hostMissing" (`#/game/ROOM/host` without a stored key).
             case flags.competition of
                 Just c ->
                     Just
@@ -772,6 +776,7 @@ init flags =
 
                             else
                                 Competition.Spectator
+                        , hostKeyMissing = c.role == "hostMissing"
                         }
 
                 Nothing ->
@@ -785,6 +790,7 @@ init flags =
 
                                     else
                                         Competition.Spectator
+                                , hostKeyMissing = False
                                 }
                             )
 
@@ -1009,7 +1015,15 @@ init flags =
             , participants = Dict.empty
             , inspectedParticipant = Nothing
             , competition =
-                Maybe.map (\route -> Competition.init route.room route.role (Maybe.withDefault "" flags.playerName)) competitionRoute
+                Maybe.map
+                    (\route ->
+                        let
+                            fresh =
+                                Competition.init route.room route.role (Maybe.withDefault "" flags.playerName)
+                        in
+                        { fresh | hostKeyMissing = route.hostKeyMissing }
+                    )
+                    competitionRoute
             , reducedMotion = flags.reducedMotion
             , nowMillis = 0
             , motorSpeed = motorRpm
@@ -9000,6 +9014,7 @@ viewCompetitionGrid model c =
 
               else
                 text ""
+            , hostKeyMissingBanner model c
             , case c.status of
                 Competition.NotFound ->
                     gridNotice (t "Kisaa ei löydy" "Competition not found") (t "Tarkista linkki." "Check the link.")
@@ -9521,6 +9536,43 @@ gridButtonWith extra testId icon label maybeMsg =
             ++ extra
         )
         [ icon |> FeatherIcons.withSize 16 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true" ], text label ]
+
+
+{-| `#/game/ROOM/host` on a device without the host key: the page works as the
+spectator view and says how to become the host.
+-}
+hostKeyMissingBanner : Model -> Competition -> Html Msg
+hostKeyMissingBanner model c =
+    if c.hostKeyMissing && c.role /= Competition.Host then
+        div
+            [ Attr.attribute "data-testid" "competition-host-key-missing"
+            , Attr.attribute "role" "status"
+            , Attr.style "display" "flex"
+            , Attr.style "align-items" "flex-start"
+            , Attr.style "gap" "10px"
+            , Attr.style "margin" "8px 12px 0"
+            , Attr.style "padding" "10px 14px"
+            , Attr.style "border-radius" "8px"
+            , Attr.style "border" "1px solid rgba(253, 230, 138, 0.4)"
+            , Attr.style "background" "rgba(253, 230, 138, 0.08)"
+            , Attr.style "color" "#fde68a"
+            , Attr.style "font-size" "14px"
+            , Attr.style "line-height" "1.4"
+            ]
+            [ FeatherIcons.key |> FeatherIcons.withSize 16 |> FeatherIcons.toHtml [ Attr.attribute "aria-hidden" "true", Attr.style "flex" "none", Attr.style "margin-top" "2px" ]
+            , div []
+                [ strong [] [ text (pickText model.language "Järjestäjän avain puuttuu tältä laitteelta." "Host key missing on this device.") ]
+                , text " "
+                , text
+                    (pickText model.language
+                        "Avaa järjestäjän linkki jakoikkunasta. Siihen asti näet kisan katsojana."
+                        "Open the host link from the share dialog. Until then you see the competition as a spectator."
+                    )
+                ]
+            ]
+
+    else
+        text ""
 
 
 gridNotice : String -> String -> Html Msg

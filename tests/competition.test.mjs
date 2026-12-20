@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
   CompetitionClient,
+  competitionRoute,
   createCompetition,
   bytesToBase64,
   base64ToBytes,
@@ -840,4 +841,75 @@ test('a browser that returns PNG for WebP (Safari) falls back to JPEG', () => {
 test('a thumbnail too large in every format is skipped', () => {
   const canvas = { toDataURL: (type) => `data:${type};base64,` + 'A'.repeat(60001) }
   assert.equal(encodeThumbnail(canvas), null)
+})
+
+// ── Routes (S2-3: the spectator link is never the host) ──────────────────────
+
+const KEY = 'abcdefghijklmnopqrstuvwxyz_-0123'
+
+test('competitionRoute: participant and spectator links never carry a host key', () => {
+  const storage = fakeStorage({ [hostKeyKey('K7P2X4Q')]: KEY })
+  assert.deepEqual(competitionRoute('#/game/k7p2x4q/b/QkYBAA', storage), {
+    roomId: 'K7P2X4Q',
+    role: 'participant',
+    hostKey: null,
+    rewriteHash: null,
+  })
+  // Even in the browser that created the competition (key stored), /watch is a spectator.
+  for (const hash of ['#/game/K7P2X4Q/watch', `#/game/K7P2X4Q/watch/${KEY}`]) {
+    assert.deepEqual(competitionRoute(hash, storage), {
+      roomId: 'K7P2X4Q',
+      role: 'spectator',
+      hostKey: null,
+      rewriteHash: null,
+    })
+  }
+  assert.equal(competitionRoute('#/grid/K7P2X4Q', storage), null)
+  assert.equal(competitionRoute('#/game/ABC', storage), null)
+})
+
+test('competitionRoute: the host link stores the key and drops it from the address', () => {
+  const storage = fakeStorage()
+  assert.deepEqual(competitionRoute(`#/game/K7P2X4Q/host/${KEY}`, storage), {
+    roomId: 'K7P2X4Q',
+    role: 'host',
+    hostKey: KEY,
+    rewriteHash: '#/game/K7P2X4Q/host',
+  })
+  assert.equal(storage.getItem(hostKeyKey('K7P2X4Q')), KEY)
+  // The rewritten address keeps working from the stored key.
+  assert.deepEqual(competitionRoute('#/game/K7P2X4Q/host', storage), {
+    roomId: 'K7P2X4Q',
+    role: 'host',
+    hostKey: KEY,
+    rewriteHash: null,
+  })
+})
+
+test('competitionRoute: #/game/ROOM/host without a stored key is hostMissing', () => {
+  for (const storage of [fakeStorage(), null]) {
+    assert.deepEqual(competitionRoute('#/game/K7P2X4Q/host', storage), {
+      roomId: 'K7P2X4Q',
+      role: 'hostMissing',
+      hostKey: null,
+      rewriteHash: null,
+    })
+  }
+  // A malformed key is not a key.
+  assert.equal(competitionRoute('#/game/K7P2X4Q/host/short', fakeStorage()).role, 'hostMissing')
+})
+
+test('competitionRoute: a host link still works for this page when storage throws', () => {
+  const throwing = {
+    getItem() {
+      throw new Error('denied')
+    },
+    setItem() {
+      throw new Error('denied')
+    },
+  }
+  const route = competitionRoute(`#/game/K7P2X4Q/host/${KEY}`, throwing)
+  assert.equal(route.role, 'host')
+  assert.equal(route.hostKey, KEY)
+  assert.equal(route.rewriteHash, '#/game/K7P2X4Q/host')
 })
