@@ -99,12 +99,20 @@ No query params. The Worker checks the origin, then applies the per-IP WS limite
 | `join` | `token`, `name?` | pending | In order: token of a **kicked** seat → `error kicked` + 4003; token of a live seat → resume (name ignored; older sockets of that seat closed **4001**); unknown token: `now > endAt` → `ended`; no/empty name → `name_required` (stay pending); non-kicked seats ≥ max → `full`; else create a seat (`bricks = bricksOf(starter)`). Reply `joined`. |
 | `spectate` | — | pending | Spectators ≥ 200 → `error full_spectators` + 4008. Reply: one `seat` (full form) per non-kicked seat, then `counts`. |
 | `host_auth` | `hostKey` | spectator | Constant-time compare of SHA-256 hex → `host_ok`, else `forbidden`. (Host must `spectate` first, so a room at the 200-spectator cap locks the host out. Accepted; D10.) |
-| `model` | `b` (payload base64, ≤ 40000 chars) | participant | Before `startAt` → ignored silently. `now > endAt+5000` → `ended`. Less than 2000 ms since the **seat's** last accepted model → `throttled{retryInMs}`. Identical to the stored model → ignored silently (no write, no fan-out). Decode/validate (§4) fails → `error rejected_build`, then `resync`. Otherwise: store, fan out `seat` with `model` + server-computed `bricks`. |
-| `thumb` | `t` (`data:image/(webp|jpeg);base64,…` ≤ 60000 chars) | participant | Same start/end rules; floor 10000 ms per seat; store + fan out `seat` with `thumb`. Ignored (no error) if the seat has no accepted model yet. |
+| `model` | `b` (payload base64, ≤ 40000 chars), `seq?` | participant | Before `startAt` → `error not_started{retryInMs: startAt−now}`. `now > endAt+5000` → `ended`. Less than 2000 ms since the **seat's** last accepted model → `throttled{retryInMs}`. Identical to the stored model → `accepted` (no write, no fan-out). Decode/validate (§4) fails → `error rejected_build`, then `resync`. Otherwise: store, reply `accepted{modelAt,bricks}`, fan out `seat` with `model` + server-computed `bricks`. |
+| `thumb` | `t` (`data:image/(webp|jpeg);base64,…` ≤ 60000 chars), `seq?` | participant | Same start/end rules (`not_started`, `ended`); floor 10000 ms per seat; store + fan out `seat` with `thumb`. Ignored (no reply) if the seat has no accepted model yet. No `accepted`. |
 | `rename` | `name` | participant | Only while `now ≤ endAt` (else `ended`); empty after sanitizing → `bad_request`; fan out `seat`. |
 | `kick` | `seat` | host | Any time; unknown/already kicked → `bad_request`. Mark kicked, send `error kicked` + close 4003 to its sockets, fan out `seat_removed` + `counts` (immediately). Frees capacity; the token can't rejoin. |
 | `start_now` | — | host | Waiting only (else `invalid_state`): `startAt=now`, `endAt=now+buildMinutes·60000`; `settings` to all; purge time and quota `end_at` recomputed. |
 | `end_now` | — | host | Building only (else `invalid_state`): `endAt=now`; `settings` to all; purge time and quota `end_at` recomputed. |
+
+**Sequence numbers.** `model` and `thumb` carry `seq`, a per-socket increasing integer chosen by the client (non-negative safe integer; anything else counts as absent). Every reply to such a frame echoes it: `accepted`, and every `error` for that frame (`not_started`, `throttled`, `ended`, `rejected_build`, `too_large`, `bad_request`, `not_joined`, `kicked`). Errors for these frames also carry `frame: "model"|"thumb"`, so `throttled` names the kind to retry. A frame > 64 KiB isn't parsed; its `type`/`seq` are found by a plain scan when present. Frames without `seq` get replies without `seq` (older clients), and the client falls back to matching replies in order.
+
+Client bookkeeping (`competition.js`):
+- In-flight models are a map `seq → payload`. **Saved** = every sent model is resolved by `accepted` and nothing newer is waiting.
+- `not_started`: the model stays pending and is sent again after `retryInMs` (+ 100 ms, at most 60 s), or at once on the next `settings` (start_now). Same for a thumbnail. This replaces the old silent ignore, which left the save state stuck at "Saving…" when the client's clock said Building a moment before the server's.
+- `throttled`: retries only the frame kind named (`frame`; older servers: the last frame sent).
+- `rejected_build`: resolves that seq as not saved; `resync` as before. Other errors for a model (`too_large`, …) resolve it as not saved.
 
 Wrong role for a message:
 - Second `join`/`spectate`, or `host_auth` before `spectate` → `invalid_state`.
@@ -123,11 +131,10 @@ Wrong role for a message:
 | `seat_removed` | `seat` | spectators |
 | `counts` | `seatsTaken`, `maxParticipants`, `online`, `spectators` | spectators, on change (coalesced ≤ 1/s; immediate after a kick) |
 | `host_ok` | — | host |
-| `error` | `code`, `message?`, `retryInMs?`, `reason?`, `detail?` | any |
+| `accepted` | `seq?`, `modelAt`, `bricks` | participant, for every accepted model (also an unchanged one) |
+| `error` | `code`, `message?`, `retryInMs?`, `reason?`, `detail?`, `frame?`, `seq?` | any |
 
-There is no acknowledgement for an accepted `model`; the client infers success from the absence of `rejected_build` (§6.1). Review open question Q5 proposes an `accepted{modelAt,bricks}` message.
-
-WS error codes: `bad_request`, `too_large`, `not_found`, `full`, `full_spectators`, `ended`, `name_required`, `kicked`, `throttled`, `forbidden`, `not_joined`, `invalid_state`, `rejected_build`, `rate_limited`. HTTP-only codes are listed in §3.1.
+WS error codes: `bad_request`, `too_large`, `not_found`, `full`, `full_spectators`, `ended`, `name_required`, `kicked`, `throttled`, `forbidden`, `not_joined`, `invalid_state`, `rejected_build`, `rate_limited`, `not_started`. HTTP-only codes are listed in §3.1.
 `rejected_build.reason` ∈ `malformed`, `too_many_parts`, `mode_changed`, `kit_changed`, `submodels_changed`, `glued_changed`, `not_in_kit`, `kit_exceeded`.
 `detail`: `{part,color,allowed,used}` for kit errors; `{part,color,x,y,z}` for glued errors; `{part}` for a loose reference.
 
@@ -286,7 +293,7 @@ Integration (`test-competition.ts` against `wrangler dev`) covers:
   - **`pushModel(bytes, {final})`**:
     - Encode to base64 and keep only the latest.
     - Send on the leading edge, then a trailing send at ≥ 3000 ms; `final` is sent as soon as possible.
-    - On `throttled`, resend the last frame type after `retryInMs`. Send nothing after `ended`.
+    - On `throttled`, resend the frame kind it names after `retryInMs`; on `not_started`, keep the model and resend it after `retryInMs` or on `settings` (§3.2 sequence numbers). Send nothing after `ended`.
     - On `rejected_build`, drop the pending latest (the Elm resync pushes again).
   - **Thumbs** (no ack exists):
     - The first thumbnail goes 1.5 s after the first sent model, unless `rejected_build` arrived.
@@ -604,8 +611,9 @@ close codes are as in §3/§13/§14/§15; the points below are choices where the
   entries count as absent. `detail`: `{part,color,allowed,used}` for kit errors, `{part,color,x,y,z}` for glued.
 
 ### Room behaviour where §3 is silent
-- `model`/`thumb` **before `startAt`** are ignored silently (no error, no store, no fan-out), so a client that
-  echoes the starter right after `joined` sees no error toast.
+- `model`/`thumb` **before `startAt`** get `error not_started{seq?, frame, retryInMs}` (no store, no fan-out).
+  Earlier they were ignored silently, which could leave the client's save state at "Saving…" (code review #3);
+  the client shows no toast for `not_started` and sends the frame again.
 - A new seat starts with `bricks = bricksOf(starter)` (not 0), so spectator cards show the glued base count.
 - Names: control/format characters stripped, trimmed, **truncated** to 24 code points (not rejected); empty →
   `name_required` on join, `bad_request` on rename.
@@ -672,7 +680,9 @@ close codes are as in §3/§13/§14/§15; the points below are choices where the
   `competition.js` sends as `host_auth`; Elm switches to host controls only on `host_ok`.
 - No ack exists for an accepted `model`, so "a thumbnail once after the first accepted model" is: the first
   thumbnail goes 1.5 s after the first sent model unless `rejected_build` arrived (which cancels it).
-  `throttled` does not say which frame it throttled; the client retries the type of the last frame it sent.
+  `throttled` did not say which frame it throttled; the client retried the type of the last frame it sent.
+  Superseded: `throttled` now carries `frame` and `seq` (§3.2), and the client falls back to the last frame
+  type only for a server that sends neither.
 - Close 4001 (replaced by another tab of the same seat) and 1001 (purged) stop reconnecting, like 4003/4004/
   4008, so two tabs never fight over a seat; the participant sees "Open in another window".
 - A `joined` for the seat this page already had (a reconnect) keeps the local board, which is newer than the

@@ -257,6 +257,7 @@ eventTests =
             \_ ->
                 [ decodeEvent [ ( "type", Encode.string "error" ), ( "code", Encode.string "rejected_build" ), ( "reason", Encode.string "kit_exceeded" ), ( "detail", Encode.object [] ) ]
                 , decodeEvent [ ( "type", Encode.string "error" ), ( "code", Encode.string "throttled" ), ( "retryInMs", Encode.int 1200 ) ]
+                , decodeEvent [ ( "type", Encode.string "error" ), ( "code", Encode.string "not_started" ), ( "seq", Encode.int 3 ), ( "frame", Encode.string "model" ), ( "retryInMs", Encode.int 1500 ) ]
                 , decodeEvent [ ( "type", Encode.string "status" ), ( "state", Encode.string "open" ) ]
                 , decodeEvent [ ( "type", Encode.string "created" ), ( "roomId", Encode.string "K7P2X4Q" ), ( "hostKey", Encode.string "key" ) ]
                 , decodeEvent [ ( "type", Encode.string "createFailed" ), ( "error", Encode.string "totp_required" ) ]
@@ -264,13 +265,14 @@ eventTests =
                     |> Expect.equal
                         [ Ok (BuildGame.ErrorEvent { code = "rejected_build", reason = Just "kit_exceeded", retryInMs = Nothing })
                         , Ok (BuildGame.ErrorEvent { code = "throttled", reason = Nothing, retryInMs = Just 1200 })
+                        , Ok (BuildGame.ErrorEvent { code = "not_started", reason = Nothing, retryInMs = Just 1500 })
                         , Ok (BuildGame.Status "open")
                         , Ok (BuildGame.Created { roomId = "K7P2X4Q", hostKey = "key" })
                         , Ok (BuildGame.CreateFailed "totp_required")
                         ]
         , test "accepted, saveState and namePrompt" <|
             \_ ->
-                [ decodeEvent [ ( "type", Encode.string "accepted" ), ( "modelAt", Encode.int 12 ), ( "bricks", Encode.int 7 ), ( "saved", Encode.bool False ) ]
+                [ decodeEvent [ ( "type", Encode.string "accepted" ), ( "seq", Encode.int 4 ), ( "modelAt", Encode.int 12 ), ( "bricks", Encode.int 7 ), ( "saved", Encode.bool False ) ]
                 , decodeEvent [ ( "type", Encode.string "accepted" ), ( "modelAt", Encode.int 12 ), ( "bricks", Encode.int 7 ) ]
                 , decodeEvent [ ( "type", Encode.string "saveState" ), ( "saved", Encode.bool False ) ]
                 , decodeEvent [ ( "type", Encode.string "namePrompt" ), ( "name", Encode.string "Aino" ) ]

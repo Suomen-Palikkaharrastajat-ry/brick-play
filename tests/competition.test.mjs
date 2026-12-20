@@ -483,6 +483,152 @@ test('the final model counts as saved only once accepted', () => {
   assert.equal(events.at(-1).saved, true)
 })
 
+// ── Acknowledgement by sequence number ────────────────────────────────────────
+
+const sent = (ws, type) => ws().json().filter((m) => m.type === type)
+const saveStates = (events) => events.filter((e) => e.type === 'saveState' || e.type === 'accepted').map((e) => e.saved)
+
+test('models and thumbnails carry an increasing seq', () => {
+  const { ws, client, clock } = seated()
+  client.pushModel([1])
+  ws().receive({ type: 'accepted', seq: 1, modelAt: 1, bricks: 1 })
+  clock.advance(3000)
+  client.pushModel([2])
+  assert.deepEqual(
+    ws().json().map((m) => [m.type, m.seq]),
+    [
+      ['model', 1],
+      ['thumb', 2],
+      ['model', 3],
+    ]
+  )
+})
+
+test('accepted is matched by seq, whatever the order', () => {
+  const { ws, client, clock, events } = seated()
+  client.pushModel([1])
+  clock.advance(3000)
+  client.pushModel([2])
+  ws().receive({ type: 'accepted', seq: 2, modelAt: 2, bricks: 2 })
+  assert.equal(events.at(-1).saved, false, 'seq 1 is still open')
+  ws().receive({ type: 'accepted', seq: 1, modelAt: 1, bricks: 1 })
+  assert.equal(events.at(-1).saved, true)
+  // The newest accepted model (seq 2) is the saved one: pushing it again stays saved.
+  client.pushModel([2])
+  clock.advance(3000)
+  assert.equal(sent(ws, 'model').length, 2)
+  assert.deepEqual(saveStates(events).slice(-1), [true])
+  // An accepted for a seq this client never sent changes nothing.
+  ws().receive({ type: 'accepted', seq: 99, modelAt: 3, bricks: 9 })
+  client.pushModel([1])
+  assert.equal(events.at(-1).saved, false)
+})
+
+test('not_started keeps the model pending and sends it again after retryInMs (never stuck saving)', () => {
+  const { ws, client, clock, events } = seated()
+  client.pushModel([1])
+  ws().receive({ type: 'error', code: 'not_started', seq: 1, frame: 'model', retryInMs: 1500 })
+  assert.equal(client.saved, false)
+  clock.advance(1599)
+  assert.equal(sent(ws, 'model').length, 1)
+  clock.advance(1)
+  assert.deepEqual(
+    sent(ws, 'model').map((m) => [m.seq, m.b]),
+    [
+      [1, bytesToBase64([1])],
+      [2, bytesToBase64([1])],
+    ]
+  )
+  ws().receive({ type: 'accepted', seq: 2, modelAt: 5, bricks: 1 })
+  assert.equal(events.at(-1).saved, true)
+  assert.equal(client.saved, true)
+})
+
+test('not_started: a newer board replaces the pending model', () => {
+  const { ws, client, clock } = seated()
+  client.pushModel([1])
+  client.pushModel([2])
+  ws().receive({ type: 'error', code: 'not_started', seq: 1, frame: 'model', retryInMs: 500 })
+  clock.advance(600)
+  assert.deepEqual(
+    sent(ws, 'model').map((m) => m.b),
+    [bytesToBase64([1]), bytesToBase64([2])]
+  )
+})
+
+test('not_started: the start transition (settings) sends the pending model at once', () => {
+  const { ws, client } = seated()
+  client.pushModel([1])
+  ws().receive({ type: 'error', code: 'not_started', seq: 1, frame: 'model', retryInMs: 60000 })
+  ws().receive({ type: 'settings', now: 2_000_000, settings: { ...welcome().settings, startAt: 2_000_000 } })
+  assert.deepEqual(
+    sent(ws, 'model').map((m) => m.seq),
+    [1, 2]
+  )
+})
+
+test('not_started for a thumbnail sends it again after retryInMs', () => {
+  const { ws, client, clock } = seated()
+  client.pushModel([1])
+  ws().receive({ type: 'accepted', seq: 1, modelAt: 1, bricks: 1 })
+  clock.advance(0)
+  ws().receive({ type: 'error', code: 'not_started', seq: 2, frame: 'thumb', retryInMs: 400 })
+  clock.advance(499)
+  assert.equal(sent(ws, 'thumb').length, 1)
+  clock.advance(1)
+  assert.equal(sent(ws, 'thumb').length, 2)
+  assert.equal(sent(ws, 'model').length, 1, 'the accepted model is not resent')
+})
+
+test('throttled names its frame: a throttled thumbnail leaves a model in flight alone', () => {
+  const { ws, client, clock, events } = seated()
+  client.pushModel([1])
+  ws().receive({ type: 'accepted', seq: 1, modelAt: 1, bricks: 1 })
+  clock.advance(3000)
+  client.pushModel([2]) // seq 3, sent after thumb seq 2
+  ws().receive({ type: 'error', code: 'throttled', seq: 2, frame: 'thumb', retryInMs: 5000 })
+  clock.advance(10000)
+  assert.equal(sent(ws, 'model').length, 2, 'the model is not resent')
+  ws().receive({ type: 'accepted', seq: 3, modelAt: 2, bricks: 2 })
+  assert.equal(events.at(-1).saved, true)
+  assert.equal(sent(ws, 'thumb').length, 2, 'the thumbnail is retried')
+})
+
+test('throttled names its frame: a throttled model is resent even if a thumbnail went out last', () => {
+  const { ws, client, clock } = seated()
+  client.pushModel([1])
+  ws().receive({ type: 'accepted', seq: 1, modelAt: 1, bricks: 1 })
+  clock.advance(15000) // thumb seq 2
+  client.pushModel([2]) // model seq 3
+  client.sendThumb() // thumb seq 4 is now the last frame sent
+  assert.deepEqual([ws().json().at(-1).type, ws().json().at(-1).seq], ['thumb', 4])
+  ws().receive({ type: 'error', code: 'throttled', seq: 3, frame: 'model', retryInMs: 800 })
+  clock.advance(800)
+  assert.deepEqual(
+    sent(ws, 'model').map((m) => m.b),
+    [bytesToBase64([1]), bytesToBase64([2]), bytesToBase64([2])]
+  )
+})
+
+test('a rejected seq resolves only that model; the others still count', () => {
+  const { ws, client, clock, events } = seated()
+  client.pushModel([1])
+  clock.advance(3000)
+  client.pushModel([2])
+  ws().receive({ type: 'error', code: 'rejected_build', seq: 1, frame: 'model', reason: 'kit_exceeded' })
+  assert.equal(client.saved, false)
+  ws().receive({ type: 'accepted', seq: 2, modelAt: 2, bricks: 2 })
+  assert.equal(events.at(-1).saved, true)
+})
+
+test('other errors for a model (too_large) resolve it as not saved', () => {
+  const { ws, client } = seated()
+  client.pushModel([1])
+  ws().receive({ type: 'error', code: 'too_large', seq: 1, frame: 'model' })
+  assert.equal(client.inflight.size, 0)
+  assert.equal(client.saved, false)
+})
+
 test('oversized thumbnails are skipped', () => {
   const { ws, client, clock } = seated({ thumb: 'data:image/webp;base64,' + 'A'.repeat(60001) })
   client.pushModel([1])

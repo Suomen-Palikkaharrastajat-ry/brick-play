@@ -24,6 +24,10 @@ export const QUICK_FAILURES_BEFORE_SLOWDOWN = 3
 // A socket may send only 3 frames before it has joined; after two `join`s on
 // one socket, a further name goes out on a fresh connection.
 const MAX_JOINS_PER_SOCKET = 2
+// After `not_started` a frame is sent again when the server's start has
+// passed (plus a margin), but at least once a minute.
+export const NOT_STARTED_MARGIN_MS = 100
+export const NOT_STARTED_MAX_RETRY_MS = 60000
 export const MAX_THUMB_CHARS = 60000
 export const MAX_MODEL_CHARS = 40000
 
@@ -198,7 +202,9 @@ export class CompetitionClient {
     this.modelChangedSinceThumb = false
     this.lastThumbAt = -Infinity
     this.thumbTimer = null
-    this.inflight = [] // models sent, waiting for `accepted` / `rejected_build` / `throttled`
+    this.seq = 0 // last `seq` sent with a model or thumb (increasing on every socket)
+    this.inflight = new Map() // seq → model base64 sent, waiting for `accepted` or an error
+    this.lastAcceptedSeq = -1
     this.saved = true
     this.nameConfirmed = false
   }
@@ -288,7 +294,7 @@ export class CompetitionClient {
       this.ws = null
       this.joined = false
       // Models in flight on a closed socket are unknown; the reconnect sends the board again.
-      this.inflight = []
+      this.inflight.clear()
       this.lastSentModel = null
       if (this.pingTimer !== null) this.clearInterval(this.pingTimer)
       this.pingTimer = null
@@ -365,9 +371,12 @@ export class CompetitionClient {
         }
         return
       case 'accepted': {
-        const model = this.inflight.shift()
-        if (model !== undefined) this.lastAccepted = model
-        this.saved = this.inflight.length === 0 && this.latest === null
+        const model = this.takeInflight(msg)
+        if (model !== undefined && !(msg.seq < this.lastAcceptedSeq)) {
+          this.lastAccepted = model
+          if (typeof msg.seq === 'number') this.lastAcceptedSeq = msg.seq
+        }
+        this.saved = this.inflight.size === 0 && this.latest === null
         this.emit({ ...toEvent(msg), saved: this.saved })
         // The first thumbnail follows the first accepted model; later ones
         // keep the 15 s spacing.
@@ -385,17 +394,70 @@ export class CompetitionClient {
         this.handleError(msg)
         this.emit(toEvent(msg))
         return
+      case 'settings':
+        this.emit(toEvent(msg))
+        // A model the server answered `not_started` goes out as soon as the
+        // building starts (start_now), not only when its retry timer fires.
+        if (this.joined && this.latest !== null) {
+          if (this.modelTimer !== null) this.clearTimeout(this.modelTimer)
+          this.modelTimer = null
+          this.flushModel()
+        }
+        return
       default:
         this.emit(toEvent(msg))
     }
   }
 
+  /**
+   * The model a reply is about: by its echoed `seq`, or the oldest one in
+   * flight when the server doesn't echo `seq` (older servers answer in order).
+   */
+  takeInflight(msg) {
+    if (typeof msg.seq === 'number') {
+      const b64 = this.inflight.get(msg.seq)
+      this.inflight.delete(msg.seq)
+      return b64
+    }
+    const first = this.inflight.entries().next()
+    if (first.done) return undefined
+    this.inflight.delete(first.value[0])
+    return first.value[1]
+  }
+
+  /** Which kind of frame an error is about (`model`, `thumb` or null). */
+  frameOf(msg) {
+    if (msg.frame === 'model' || msg.frame === 'thumb') return msg.frame
+    if (typeof msg.seq === 'number') return this.inflight.has(msg.seq) ? 'model' : 'thumb'
+    return null
+  }
+
+  /** Keep a model the server didn't take yet (throttled, not started) and send it again after `wait`. */
+  retryModel(msg, wait) {
+    const b64 = this.takeInflight(msg)
+    if (b64 === undefined) return
+    if (this.latest === null) this.latest = b64
+    if (this.lastSentModel === b64) this.lastSentModel = null
+    if (this.modelTimer !== null) this.clearTimeout(this.modelTimer)
+    this.modelTimer = this.setTimeout(() => {
+      this.modelTimer = null
+      this.flushModel()
+    }, wait)
+  }
+
+  retryThumb(wait) {
+    this.modelChangedSinceThumb = true
+    this.scheduleThumb(wait)
+  }
+
   handleError(msg) {
+    const frame = this.frameOf(msg)
     switch (msg.code) {
       case 'full':
         this.stopJoining = true
         return
       case 'ended':
+        if (frame === 'model') this.takeInflight(msg)
         if (this.joined) {
           this.ended = true
           this.latest = null
@@ -420,24 +482,23 @@ export class CompetitionClient {
         return
       case 'throttled': {
         const wait = Math.max(0, Number(msg.retryInMs) || MODEL_INTERVAL_MS)
-        if (this.lastFrameType === 'thumb') {
-          this.scheduleThumb(wait)
-        } else if (this.lastSentModel !== null) {
-          this.inflight.shift()
-          if (this.latest === null) this.latest = this.lastSentModel
-          this.lastSentModel = null
-          if (this.modelTimer !== null) this.clearTimeout(this.modelTimer)
-          this.modelTimer = this.setTimeout(() => {
-            this.modelTimer = null
-            this.flushModel()
-          }, wait)
-        }
+        // Older servers don't say which frame; then it was the last one sent.
+        if ((frame ?? this.lastFrameType) === 'thumb') this.retryThumb(wait)
+        else this.retryModel(msg, wait)
+        return
+      }
+      case 'not_started': {
+        // Our clock said "building" a little before the server's did: keep
+        // the frame and send it when the server's start has passed.
+        const wait = Math.min(NOT_STARTED_MAX_RETRY_MS, Math.max(0, Number(msg.retryInMs) || 0)) + NOT_STARTED_MARGIN_MS
+        if (frame === 'thumb') this.retryThumb(wait)
+        else this.retryModel(msg, wait)
         return
       }
       case 'rejected_build':
         // The server answers with `resync`; the board goes back to the last
         // accepted build, so whatever was waiting is stale.
-        this.inflight.shift()
+        this.takeInflight(msg)
         this.latest = null
         this.lastSentModel = null
         if (this.modelTimer !== null) this.clearTimeout(this.modelTimer)
@@ -446,9 +507,12 @@ export class CompetitionClient {
         this.thumbTimer = null
         this.modelChangedSinceThumb = false
         // The board goes back to the last accepted build.
-        this.setSaved(this.inflight.length === 0)
+        this.setSaved(this.inflight.size === 0)
         return
       default:
+        // Any other error for a model (too_large, bad_request, …) resolves it
+        // as not saved.
+        if (frame === 'model') this.takeInflight(msg)
     }
   }
 
@@ -529,7 +593,7 @@ export class CompetitionClient {
     const b64 = bytesToBase64(bytes || [])
     if (b64.length > MAX_MODEL_CHARS) return
     this.latest = b64
-    if (b64 !== this.lastAccepted || this.inflight.length > 0) this.setSaved(false)
+    if (b64 !== this.lastAccepted || this.inflight.size > 0) this.setSaved(false)
     if (final) {
       if (this.modelTimer !== null) this.clearTimeout(this.modelTimer)
       this.modelTimer = null
@@ -554,14 +618,16 @@ export class CompetitionClient {
     const b64 = this.latest
     if (b64 === this.lastSentModel) {
       this.latest = null
-      if (this.inflight.length === 0 && b64 === this.lastAccepted) this.setSaved(true)
+      if (this.inflight.size === 0 && b64 === this.lastAccepted) this.setSaved(true)
       return
     }
-    if (!this.send({ type: 'model', b: b64 })) return
+    const seq = this.seq + 1
+    if (!this.send({ type: 'model', seq, b: b64 })) return
+    this.seq = seq
     this.latest = null
     this.lastSentModel = b64
     this.lastModelAt = this.now()
-    this.inflight.push(b64)
+    this.inflight.set(seq, b64)
     this.modelChangedSinceThumb = true
   }
 
@@ -587,7 +653,9 @@ export class CompetitionClient {
     }
     const deliver = (t) => {
       if (typeof t !== 'string' || !/^data:image\/(webp|jpeg);base64,/.test(t) || t.length > MAX_THUMB_CHARS) return
-      if (this.send({ type: 'thumb', t })) {
+      const seq = this.seq + 1
+      if (this.send({ type: 'thumb', seq, t })) {
+        this.seq = seq
         this.lastThumbAt = this.now()
         this.modelChangedSinceThumb = false
       }
