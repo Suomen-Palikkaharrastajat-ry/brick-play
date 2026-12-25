@@ -8,6 +8,7 @@ import { encodeHash, toUint8Array } from './vendor/brick-studio/packages/brick-f
 import { Broadcaster, Viewer } from './share.js'
 import { canvasToPng, drawContactSheet } from './contact-sheet.js'
 import { CompetitionClient, competitionRoute, createCompetition, encodeThumbnail, PLAYER_NAME_KEY } from './competition.js'
+import { createPlayClubBridge, resolveInitialPlayerName } from './club-integration.js'
 import { installBufferCache } from './webgl-buffer-cache.js'
 import { initCrashGuard } from './crash-guard.js'
 import { initWebglRecovery } from './webgl-recovery.js'
@@ -160,6 +161,17 @@ if (competitionRouteInfo?.rewriteHash) {
 }
 const competitionHostKey = competitionRole === 'host' ? competitionRouteInfo.hostKey : null
 
+const initialPlayerName = resolveInitialPlayerName({
+  storedName: readStored(PLAYER_NAME_KEY) || '',
+})
+if (initialPlayerName && safeStorage) {
+  try {
+    safeStorage.setItem(PLAYER_NAME_KEY, initialPlayerName)
+  } catch {
+    // ignore storage errors
+  }
+}
+
 const runtime = initBricksRuntime({
   elm: Elm.Main,
   node: document.getElementById('app'),
@@ -175,7 +187,7 @@ const runtime = initBricksRuntime({
     language: readLanguage(),
     testApiEnabled,
     baseUrl: window.location.origin + window.location.pathname,
-    playerName: readStored(PLAYER_NAME_KEY),
+    playerName: initialPlayerName,
     reducedMotion: Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches),
     competition: competitionRoomId ? { roomId: competitionRoomId, role: competitionRole } : null,
   },
@@ -184,6 +196,30 @@ const runtime = initBricksRuntime({
   useWindowResize: true,
   dragDropTarget: window,
   suppressGestureTarget: window,
+})
+
+let competition = null
+const clubBridge = createPlayClubBridge({
+  language: readLanguage(),
+  onVisitorName: (name) => {
+    if (safeStorage) {
+      try {
+        safeStorage.setItem(PLAYER_NAME_KEY, name)
+      } catch {
+        // ignore storage errors
+      }
+    }
+    competition?.rename(name)
+  },
+})
+
+runtime.app?.ports?.setUrlHash?.subscribe((bytes) => {
+  try {
+    const hash = encodeHash(toUint8Array(bytes))
+    clubBridge.setBuildHash(hash)
+  } catch {
+    // ignore hash encode errors
+  }
 })
 
 runtime.app?.ports?.rememberHintSeen?.subscribe(rememberHintSeen)
@@ -239,6 +275,10 @@ if (runtime.app?.ports?.copyToClipboard) {
     const text = typeof data === 'string'
       ? data
       : encodeHash(toUint8Array(data))
+    clubBridge.setBuildHash(text)
+    if (clubBridge.embedded) {
+      clubBridge.carryBuild(text)
+    }
     const toCopy = text.startsWith('#')
       ? new URL(text, window.location.href).href
       : text
@@ -280,6 +320,7 @@ if (runtime.app?.ports?.startBroadcast) {
         onViewers: (count) => runtime.app?.ports?.broadcastViewersChanged?.send(count),
         onStatus: (status) => {
           if (status === 'ended') {
+            clubBridge.reportSession({ active: false })
             runtime.app?.ports?.broadcastStopped?.send(null)
           }
         },
@@ -288,6 +329,12 @@ if (runtime.app?.ports?.startBroadcast) {
     )
     broadcaster.start().then(() => {
       const watchUrl = `${window.location.origin}${window.location.pathname}#/watch/${broadcaster.roomId}`
+      clubBridge.reportSession({
+        active: true,
+        kind: 'watch',
+        code: broadcaster.roomId,
+        hash: `#/watch/${broadcaster.roomId}`,
+      })
       runtime.app?.ports?.broadcastStarted?.send({
         roomId: broadcaster.roomId,
         watchUrl,
@@ -303,6 +350,7 @@ if (runtime.app?.ports?.stopBroadcast) {
     if (broadcaster) {
       broadcaster.stop()
       broadcaster = null
+      clubBridge.reportSession({ active: false })
       runtime.app?.ports?.broadcastStopped?.send(null)
     }
   })
@@ -480,7 +528,6 @@ function captureThumb() {
 }
 
 const sendCompetitionEvent = (event) => runtime.app?.ports?.competitionEvent?.send(event)
-let competition = null
 if (competitionRoomId) {
   competition = new CompetitionClient({
     signalingUrl,
@@ -491,6 +538,26 @@ if (competitionRoomId) {
     onEvent: sendCompetitionEvent,
   })
   competition.start()
+  clubBridge.reportSession({
+    active: true,
+    kind: 'competition',
+    code: competitionRoomId,
+    hash: `#/game/${competitionRoomId}`,
+  })
+} else if (isViewer && viewerRoomId) {
+  clubBridge.reportSession({
+    active: true,
+    kind: 'watch',
+    code: viewerRoomId,
+    hash: `#/watch/${viewerRoomId}`,
+  })
+} else if (isReverseHost && reverseHostRoomId) {
+  clubBridge.reportSession({
+    active: true,
+    kind: 'grid',
+    code: reverseHostRoomId,
+    hash: `#/grid/${reverseHostRoomId}`,
+  })
 }
 
 runtime.app?.ports?.competitionCommand?.subscribe((command) => {
@@ -501,7 +568,15 @@ runtime.app?.ports?.competitionCommand?.subscribe((command) => {
         starterBytes: command.starter,
         totp: command.totp || undefined,
       })
-        .then((result) => sendCompetitionEvent({ type: 'created', roomId: result.roomId, hostKey: result.hostKey }))
+        .then((result) => {
+          clubBridge.reportSession({
+            active: true,
+            kind: 'competition',
+            code: result.roomId,
+            hash: `#/game/${result.roomId}`,
+          })
+          sendCompetitionEvent({ type: 'created', roomId: result.roomId, hostKey: result.hostKey })
+        })
         .catch((err) => sendCompetitionEvent({ type: 'createFailed', error: err?.code || 'network' }))
       break
     case 'model':
